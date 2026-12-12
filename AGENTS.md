@@ -3,7 +3,7 @@ Private docs + task board: if `ape/` exists, run `ape`, then read `ape/_FRAMEWOR
 add to this file, which holds the rules shared with everyone working on the code.
 <!-- /ape -->
 
-# larder
+# kstash
 
 An embedded key-value store for derived-data caches (compiler outputs, shaders, bytecode) shared by many short-lived
 processes on one machine, with no daemon. Written in [Kova](https://github.com/kovalang-org/kova); ships as a C
@@ -26,7 +26,7 @@ redirections (`tools/kova doc 'fs::RandomAccessFile->write_at'`).
 ## Build and test
 
 - `tools/kova check`, `tools/kova test`, `tools/kova test --release`, `tools/kova build --release` (writes
-  `kova-out/release/liblarder.a`, `.so`, `larder.h`), from the repository root.
+  `kova-out/release/libkstash.a`, `.so`, `kstash.h`), from the repository root.
 - Layout, modules and test files: `DESIGN.md`.
 - Commits: Conventional Commits (`feat(index): …`, `test(sim): …`, `fix: …`), the why in the body.
 
