@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The kova this project is built with: $KOVA if set, else the install linked at .kova (ignored by git).
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec "${KOVA:-$here/.kova/bin/kova}" "$@"
