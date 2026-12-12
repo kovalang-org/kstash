@@ -1,0 +1,181 @@
+// OsDisk: the disk of the product (`DESIGN.md` §15). The index and segments are read through mappings; everything
+// else (manifest, writes, directory, lock, sync) is `FsDisk`'s, which the simulated tests cover.
+
+import std
+import kstash::core
+import kstash::fsdisk
+
+pub struct OsDisk implements core::Disk {
+    fs: fsdisk::FsDisk,
+    // A `File`'s id is its slot; a closed file's slot is reused.
+    files: List<?Open>,
+}
+
+enum Open {
+    Mapped {
+        m: Mapping,
+    },
+    Fs {
+        f: core::File,
+    },
+}
+
+// Opens the store at `<path>`, creating `<path>/v1/` if missing.
+pub fn OsDisk.open(path: String, io: std::Io) OsDisk!std::IoError {
+    let fs = try fsdisk::FsDisk.open(path, io)
+    return OsDisk{ fs: own fs, files: List<?Open>.new() }
+}
+
+fn (d: mut OsDisk)->add(open: own Open) core::File {
+    for i in 0..<d.files.len() {
+        if d.files[i] == null {
+            d.files[i] = own open
+            return core::File{ id: u32(i) }
+        }
+    }
+    d.files->push(own open)
+    return core::File{ id: u32(d.files.len() - 1) }
+}
+
+// What `f` is, or null if it isn't open.
+fn (d: mut OsDisk)->opened(f: core::File) ?mut Open in d {
+    if usize(f.id) >= d.files.len() {
+        return null
+    }
+    return d.files[usize(f.id)]
+}
+
+// `FsDisk`'s file behind `f`: `NotOpen` if `f` isn't open, `PermissionDenied` if it is mapped (read-only).
+fn (d: mut OsDisk)->fs_file(f: core::File) core::File!std::IoError {
+    let open: ?Open = d->opened(f)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    match open {
+        Open.Mapped => return std::IoError.PermissionDenied
+        Open.Fs => return open.f
+    }
+}
+
+pub fn (d: mut OsDisk)->open_read(
+    name: core::Name,
+    limit: u64,
+    io: std::Io,
+) ?core::File!std::IoError {
+    match name {
+        core::Name.Index, core::Name.Segment => {
+            let m: ?Mapping = try Mapping.open(d.fs.path(name), limit)
+            if m == null {
+                return null
+            }
+            return d->add(Open.Mapped{ m: own m })
+        }
+        _ => {
+            let f: ?core::File = try d.fs->open_read(name, limit, io)
+            if f == null {
+                return null
+            }
+            return d->add(Open.Fs{ f: f })
+        }
+    }
+}
+
+// A mapped file's read never returns an error (`Mapping.read_at`); a file from FsDisk is read with `pread`.
+pub fn (d: mut OsDisk)->read_at(
+    f: core::File,
+    off: u64,
+    buf: mut []u8,
+    io: std::Io,
+) bool!std::IoError {
+    let open: ?mut Open = mut d->opened(f)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    match open {
+        Open.Mapped => return open.m->read_at(off, mut buf)
+        Open.Fs => {
+            let g: core::File = open.f
+            return try d.fs->read_at(g, off, mut buf, io)
+        }
+    }
+}
+
+pub fn (d: mut OsDisk)->size(f: core::File, io: std::Io) u64!std::IoError {
+    let open: ?mut Open = mut d->opened(f)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    match open {
+        Open.Mapped => return try open.m->size()
+        Open.Fs => {
+            let g: core::File = open.f
+            return try d.fs->size(g, io)
+        }
+    }
+}
+
+pub fn (d: mut OsDisk)->open_write(name: core::Name, io: std::Io) core::File!std::IoError {
+    let f: core::File = try d.fs->open_write(name, io)
+    return d->add(Open.Fs{ f: f })
+}
+
+pub fn (d: mut OsDisk)->create(name: core::Name, io: std::Io) core::File!std::IoError {
+    let f: core::File = try d.fs->create(name, io)
+    return d->add(Open.Fs{ f: f })
+}
+
+pub fn (d: mut OsDisk)->write_at(f: core::File, off: u64, bytes: []u8, io: std::Io) !std::IoError {
+    let g: core::File = try d->fs_file(f)
+    try d.fs->write_at(g, off, bytes, io)
+}
+
+pub fn (d: mut OsDisk)->grow(f: core::File, n: u64, io: std::Io) !std::IoError {
+    let g: core::File = try d->fs_file(f)
+    try d.fs->grow(g, n, io)
+}
+
+pub fn (d: mut OsDisk)->sync(f: core::File, io: std::Io) !std::IoError {
+    let g: core::File = try d->fs_file(f)
+    try d.fs->sync(g, io)
+}
+
+pub fn (d: mut OsDisk)->sync_dir(io: std::Io) !std::IoError {
+    try d.fs->sync_dir(io)
+}
+
+pub fn (d: mut OsDisk)->rename(from: core::Name, to: core::Name, io: std::Io) !std::IoError {
+    try d.fs->rename(from, to, io)
+}
+
+pub fn (d: mut OsDisk)->remove(name: core::Name, io: std::Io) !std::IoError {
+    try d.fs->remove(name, io)
+}
+
+pub fn (d: mut OsDisk)->list(io: std::Io) List<core::Name>!std::IoError {
+    return try d.fs->list(io)
+}
+
+pub fn (d: mut OsDisk)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError {
+    return try d.fs->lock_writer(timeout, io)
+}
+
+pub fn (d: mut OsDisk)->unlock_writer(io: std::Io) {
+    d.fs->unlock_writer(io)
+}
+
+// Closes FsDisk's file, or unmaps a mapped one (dropping its slot runs `Mapping.cleanup`); the core closes a mapped
+// file only between calls of its API (`DESIGN.md` §12). Closing a file that isn't open does nothing.
+pub fn (d: mut OsDisk)->close(f: core::File, io: std::Io) {
+    let open: ?Open = d->opened(f)
+    if open == null {
+        return
+    }
+    match open {
+        Open.Mapped => {}
+        Open.Fs => {
+            let g: core::File = open.f
+            d.fs->close(g, io)
+        }
+    }
+    d.files[usize(f.id)] = null
+}

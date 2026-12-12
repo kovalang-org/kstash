@@ -1,0 +1,164 @@
+import std
+import std::fs
+import std::random
+import std::testing
+import std::time
+import std::math
+
+// The oracle: the byte every test file holds at offset `i`.
+fn byte_at(i: u64) u8 {
+    return u8((i *% 131 +% (i >> 12)) & 0xff)
+}
+
+fn expected(off: u64, n: u64) List<u8> {
+    var out = List<u8>.new()
+    for i in off..<(off + n) {
+        out->push(byte_at(i))
+    }
+    return out
+}
+
+// Writes the oracle's bytes `from..<to` of `path`, creating it.
+fn fill(path: String, from: u64, to: u64, io: std::Io) !std::IoError {
+    var f = try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+    try f->write_at(from, expected(from, to - from), io)
+}
+
+// True if `n` bytes at `off` read and are the oracle's.
+fn (m: mut Mapping)->reads_right(off: u64, n: u64) bool {
+    var buf = List<u8>.filled(usize(n), 0)
+    return m->read_at(off, mut buf) && buf == expected(off, n)
+}
+
+fn (m: mut Mapping)->reads(off: u64, n: u64) bool {
+    var buf = List<u8>.filled(usize(n), 0)
+    return m->read_at(off, mut buf)
+}
+
+test "reads below the EOF and the reservation, false past either" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/seg.1"
+    try fill(path, 0, 10000, io)
+    var m: ?Mapping = try Mapping.open(path, 16384)
+    if m == null {
+        panic("not found")
+    }
+    testing::expect(m->reads_right(0, 10000))
+    testing::expect(m->reads_right(9900, 100))
+    testing::expect(!m->reads(9901, 100))
+    // An empty read within the reservation is true past the EOF too, as through `FsDisk`.
+    testing::expect(m->reads(10000, 0))
+    testing::expect(m->reads(16384, 0))
+    // Appended by another handle: the next read past the EOF refreshes it.
+    try fill(path, 10000, 20000, io)
+    testing::expect(m->reads_right(9901, 100))
+    testing::expect(m->reads_right(16000, 384))
+    testing::expect(!m->reads(16000, 385))
+    testing::expect(!m->reads(16385, 0))
+    testing::expect(!m->reads(u64.MAX, 1))
+    testing::expect(!m->reads(u64.MAX - 2, 4))
+    try fs::remove_tree(dir, io)
+}
+
+test "a missing file, a directory, a link and a NUL in the path are null; an empty reservation reads nothing" (
+    io: std::Io,
+) {
+    let dir: String = try fs::mkdtemp(io)
+    testing::expect(try Mapping.open("${dir}/seg.1", 4096) == null)
+    try fill("${dir}/seg.1", 0, 100, io)
+    var m: ?Mapping = try Mapping.open("${dir}/seg.1", 0)
+    if m == null {
+        panic("not found")
+    }
+    testing::expect(m->reads(0, 0))
+    testing::expect(!m->reads(0, 1))
+    testing::expect(try Mapping.open(dir, 4096) == null)
+    try fs::symlink("${dir}/seg.1", "${dir}/seg.2", io)
+    testing::expect(try Mapping.open("${dir}/seg.2", 4096) == null)
+    testing::expect(try Mapping.open("${dir}/seg.1\0", 4096) == null)
+    try fs::remove_tree(dir, io)
+}
+
+test "a file unlinked while mapped still reads" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/index.3"
+    try fill(path, 0, 50000, io)
+    var m: ?Mapping = try Mapping.open(path, 65536)
+    if m == null {
+        panic("not found")
+    }
+    try fs::remove(path, io)
+    testing::expect(try fs::stat(path, io) == null)
+    testing::expect(m->reads_right(0, 50000))
+    testing::expect(!m->reads(49000, 1001))
+    try fs::remove_tree(dir, io)
+}
+
+const RACE_END: u64 = 4 << 20
+
+// Appends the oracle's bytes in uneven pieces, as a writer appends records.
+fn append_all(path: String, io: std::Io) !std::IoError {
+    var f = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    var at: u64 = 1
+    for at < RACE_END {
+        let n: u64 = math::min(RACE_END - at, 1 + random::below(u64(20000), io))
+        try f->write_at(at, expected(at, n), io)
+        at += n
+        try time::sleep(20us, io)
+    }
+}
+
+// A cap on the reader's tries, so a writer that stops early fails the test instead of hanging it: far more than the
+// 1-3 × 10^5 tries the writer's few hundred appends take.
+const RACE_MAX_READS: u64 = 20_000_000
+
+// Reads at random offsets, on a thread of its own and without pause, until the whole file reads; every read that
+// succeeds holds the oracle's bytes. Returns how many succeeded past the first EOF.
+fn read_racing(path: String, seed: u64) u64!std::IoError {
+    var m: ?Mapping = try Mapping.open(path, RACE_END)
+    if m == null {
+        return std::IoError.NotFound
+    }
+    var rng = random::PredictableGenerator.new(seed)
+    var past_first_eof: u64 = 0
+    var tries: u64 = 0
+    for !m->reads(RACE_END - 1, 1) {
+        tries += 1
+        if tries > RACE_MAX_READS {
+            panic("the file didn't fill within ${RACE_MAX_READS} reads")
+        }
+        let n: u64 = 1 + rng->below(u64(4096))
+        let off: u64 = rng->below(RACE_END - n)
+        var buf = List<u8>.filled(usize(n), 0)
+        if m->read_at(off, mut buf) {
+            testing::expect(buf == expected(off, n))
+            if off > 0 {
+                past_first_eof += 1
+            }
+        }
+    }
+    testing::expect(m->reads_right(0, RACE_END))
+    return past_first_eof
+}
+
+fn read_racing_on_cpu(path: String, seed: u64, cpu: std::Cpu) u64!std::IoError {
+    let hits: u64
+    taskgroup (cpu) {
+        hits = try spawn read_racing(path, seed)
+    }
+    return hits
+}
+
+test "reads racing appends by another handle" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/seg.7"
+    try fill(path, 0, 1, io)
+    let cpu: std::Cpu = io.cpu()
+    let hits: u64
+    taskgroup (io) {
+        try spawn append_all(path, io)
+        hits = try spawn read_racing_on_cpu(path, random::seed(io), cpu)
+    }
+    testing::expect(hits > 100)
+    try fs::remove_tree(dir, io)
+}

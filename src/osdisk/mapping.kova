@@ -1,0 +1,115 @@
+import c
+import std
+import std::ptr
+
+// A read-only shared mapping of a store file's first `limit` bytes (a reservation: it may pass the EOF), and the
+// file's EOF as last observed. Reads touch only bytes below both (I13): a byte past the EOF would raise `SIGBUS`.
+struct Mapping implements std::Cleanup, std::AnyThread {
+    fd: i32,
+    // Null when `limit` is 0: `mmap` takes no empty length.
+    base: ?Ptr<u8>,
+    limit: u64,
+    eof: u64,
+}
+
+// Maps `path`; null if nothing there is a regular file: missing, or a link, directory, FIFO, socket or device
+// (foreign content, as `list` treats it), or a path with a NUL byte (it can't name a file).
+//
+// `never_blocks`: the open can't wait (`O_NONBLOCK`: a FIFO opens at once, then fails the regular-file check),
+// and `fstat` and `mmap` only read and set up kernel state.
+#c(never_blocks)
+fn Mapping.open(path: String, limit: u64) ?Mapping!std::IoError {
+    let cpath: ?ptr::CString = ptr::CString.from(path.clone())
+    if cpath == null {
+        return null
+    }
+    let fd: i32 = c::kstash_open_ro(cpath)
+    if fd < 0 {
+        // ELOOP: a link (`O_NOFOLLOW`); ENXIO, ENODEV: a socket or a device without a driver.
+        if fd == -c::ENOENT || fd == -c::ELOOP || fd == -c::ENXIO || fd == -c::ENODEV {
+            return null
+        }
+        return os_error(-fd)
+    }
+    var m = Mapping{ fd: fd, base: null, limit: limit, eof: 0 }
+    let size: i64 = c::kstash_fd_size(fd)
+    if size == -c::ENOENT {
+        return null
+    }
+    if size < 0 {
+        return os_error(i32(-size))
+    }
+    m.eof = u64(size)
+    if limit > 0 {
+        let failed: i32 = c::kstash_map_ro(fd, usize(limit), mut m.base)
+        if failed < 0 {
+            return os_error(-failed)
+        }
+    }
+    return m
+}
+
+// The file's size now, or -errno; it becomes the EOF reads trust.
+#c(never_blocks)
+fn (m: mut Mapping)->refresh() i64 {
+    let size: i64 = c::kstash_fd_size(m.fd)
+    if size >= 0 {
+        m.eof = u64(size)
+    }
+    return size
+}
+
+#c(never_blocks)
+fn (m: mut Mapping)->size() u64!std::IoError {
+    let size: i64 = m->refresh()
+    if size < 0 {
+        return os_error(i32(-size))
+    }
+    return u64(size)
+}
+
+// Copies the bytes at `off` into `buf`, or returns false: past the reservation, or past the EOF after one refresh
+// (a failed refresh included). An empty read within the reservation is true, past the EOF too, as `FsDisk`'s
+// (`pread` of nothing succeeds anywhere). Never an error: a page that can't be read raises `SIGBUS` (`DESIGN.md` §1).
+//
+// `never_blocks`: `memcpy` from the mapping may fault pages in from disk, a bounded wait like any memory access.
+#c(never_blocks)
+fn (m: mut Mapping)->read_at(off: u64, buf: mut []u8) bool {
+    let n: u64 = u64(buf.len())
+    if off > m.limit || n > m.limit - off {
+        return false
+    }
+    if n == 0 {
+        return true
+    }
+    if off + n > m.eof && (m->refresh() < 0 || off + n > m.eof) {
+        return false
+    }
+    // Null only for an empty reservation, which never gets here.
+    if m.base == null {
+        return false
+    }
+    c::memcpy(mut buf, ptr::add(m.base, usize(off)), usize(n))
+    return true
+}
+
+#c(never_blocks)
+fn (m: mut Mapping)->cleanup() {
+    if m.base != null {
+        c::munmap(m.base, usize(m.limit))
+    }
+    c::close(m.fd)
+}
+
+fn os_error(errno: i32) std::IoError {
+    if errno == c::EACCES || errno == c::EPERM {
+        return std::IoError.PermissionDenied
+    }
+    if errno == c::ENOTDIR {
+        return std::IoError.NotDir
+    }
+    if errno == c::EIO {
+        return std::IoError.Device
+    }
+    return std::IoError.Other
+}

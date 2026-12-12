@@ -1,0 +1,100 @@
+import std
+import std::env
+import std::fs
+import std::math
+import std::random
+import std::testing
+import std::time
+import kstash::core
+import kstash::fsdisk
+
+const BENCH_FILE: u64 = 16 << 20
+const BENCH_READS: usize = 5000
+const BENCH_READ: u64 = 1024
+const BENCH_ROUNDS: usize = 5
+const BENCH_SEG: core::Name = core::Name.Segment{ gen: 1 }
+
+fn bench_offsets() List<u64> {
+    var rng = random::PredictableGenerator.new(42)
+    var offs = List<u64>.new()
+    for _ in 0..<BENCH_READS {
+        offs->push(rng->below(BENCH_FILE / BENCH_READ) * BENCH_READ)
+    }
+    return offs
+}
+
+// One round of reads of `f` through `d`; the sum of the first bytes read.
+fn bench_round(
+    d: mut core::Disk,
+    f: core::File,
+    offs: []u64,
+    buf: mut []u8,
+    io: std::Io,
+) u64!std::IoError {
+    var sum: u64 = 0
+    for off in offs {
+        if try d->read_at(f, off, mut buf, io) {
+            sum +%= u64(buf[0])
+        }
+    }
+    return sum
+}
+
+// Why reads map: 5,000 random 1 KiB reads of a warm 16 MiB segment through `OsDisk` (a fresh handle per round, so
+// its page faults count, as in a fresh process; and a handle that read before) and through `FsDisk` (`pread`).
+// Best of 5 rounds, appended to `$KSTASH_BENCH_OUT` if set (a passing release test shows no output) with the
+// directory it ran in. Asserts only that all read the same bytes. The file lives under `$TMPDIR`: set it to a disk
+// file system (`TMPDIR=/var/tmp`) where `/tmp` is a tmpfs, as on Fedora, to measure what a cache sees:
+// `KSTASH_BENCH_OUT=<file> TMPDIR=/var/tmp tools/kova test --release src/osdisk/bench.test.kova`.
+test "bench: 5,000 random 1 KiB reads, OsDisk vs FsDisk" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    var fsd = try fsdisk::FsDisk.open(path, io)
+    let w: core::File = try fsd->create(BENCH_SEG, io)
+    var chunk = List<u8>.filled(1 << 20, 0)
+    for at in 0..<(BENCH_FILE >> 20) {
+        random::fill(mut chunk, io)
+        try fsd->write_at(w, at << 20, chunk, io)
+    }
+    fsd->close(w, io)
+    let offs: List<u64> = bench_offsets()
+    let r: ?core::File = try fsd->open_read(BENCH_SEG, BENCH_FILE, io)
+    var warm = try OsDisk.open(path, io)
+    let m: ?core::File = try warm->open_read(BENCH_SEG, BENCH_FILE, io)
+    if r == null || m == null {
+        panic("not found")
+    }
+    var buf = List<u8>.filled(usize(BENCH_READ), 0)
+    let want: u64 = try bench_round(mut fsd, r, offs, mut buf, io)
+    var best_fresh: std::Duration = 10s
+    var best_warm: std::Duration = 10s
+    var best_pread: std::Duration = 10s
+    for _ in 0..<BENCH_ROUNDS {
+        let t0: std::Instant = time::monotonic(io)
+        var fresh = try OsDisk.open(path, io)
+        let f: ?core::File = try fresh->open_read(BENCH_SEG, BENCH_FILE, io)
+        if f == null {
+            panic("not found")
+        }
+        let sum_fresh: u64 = try bench_round(mut fresh, f, offs, mut buf, io)
+        let t1: std::Instant = time::monotonic(io)
+        let sum_warm: u64 = try bench_round(mut warm, m, offs, mut buf, io)
+        let t2: std::Instant = time::monotonic(io)
+        let sum_pread: u64 = try bench_round(mut fsd, r, offs, mut buf, io)
+        let t3: std::Instant = time::monotonic(io)
+        testing::expect(sum_fresh == want)
+        testing::expect(sum_warm == want)
+        testing::expect(sum_pread == want)
+        best_fresh = math::min(best_fresh, t1 - t0)
+        best_warm = math::min(best_warm, t2 - t1)
+        best_pread = math::min(best_pread, t3 - t2)
+    }
+    let out: ?String = env::get("KSTASH_BENCH_OUT", io)
+    if out != null {
+        var o = try fs::FileWriter.open(out, fs::IfExists.Append, io)
+        try o->write(
+            "5,000 random 1 KiB reads of ${BENCH_FILE >> 20} MiB, best of ${BENCH_ROUNDS}, in ${path}: OsDisk fresh handle ${best_fresh}, OsDisk ${best_warm}, FsDisk ${best_pread}\n",
+            io,
+        )
+    }
+    try fs::remove_tree(path, io)
+}

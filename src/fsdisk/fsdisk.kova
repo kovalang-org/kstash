@@ -48,7 +48,8 @@ fn (d: mut FsDisk)->add(open: own Open) core::File {
 
 // Whether `p` names a regular file itself (`lstat`): false if missing or anything else (a directory, link, FIFO,
 // socket, device). kstash makes only regular files, so anything else at its names is foreign content, as in `list`:
-// it reads as missing, and the writer replaces it as it would garbage bytes (`DESIGN.md` D13).
+// it reads as missing, and the writer replaces it as it would garbage bytes (`DESIGN.md` §15, `open_read` and
+// `open_write`).
 fn regular(p: String, io: std::Io) bool!std::IoError {
     let st: ?fs::Stat = try fs::lstat(p, io)
     return st != null && st.kind == fs::Kind.File

@@ -165,7 +165,7 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
 | value | ≤ 1,048,575 B | 20-bit `len` in a slot; bigger outputs belong in files |
 | budget `B` | 1 MiB–64 GiB, default 256 MiB | above, the index cap (§5) limits entries, not disk |
 | segment `S` | `clamp(pow2 ≤ B / 32, 64 KiB, 64 MiB)`, not an option | eviction granularity ~3% of `B` |
-| segment reservation | `S` + 1 MiB + 48 B; `OsDisk` rounds it up to the page size when it maps | a segment ends at most one record past `S` |
+| segment reservation | `S` + 1 MiB + 48 B; the kernel rounds a mapping of it to whole pages, reads stay within it | a segment ends at most one record past `S` |
 | index | slots: 16 × `nslots` ≤ min(`B` / 8, 256 MiB), + 2 KiB of tail slots | §5 |
 | processes, handles | any; one writer at a time | |
 
@@ -478,7 +478,8 @@ void kstash_close(Kstash *s); /* s may be NULL */
 
 ```
 kova.toml             name = "kstash"
-c.h                   mmap, munmap, open/fstat/close for mapping
+c.h                   open/fstat/mmap/munmap/close for read-only mappings; memcpy, the one call that isn't the
+                      OS's, until std can copy from a pointer into a slice without allocating
 src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
 src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
                       rebuild, wipe; no C, no OS calls
@@ -502,8 +503,8 @@ test disk can tell what each write is.
 
 | method | contract |
 |---|---|
-| `open_read(name, limit) ?File!IoError` | null if not found or not a regular file (a directory, link, FIFO: foreign content, as in `list`), found before any open (`lstat`), so a FIFO there doesn't block it (one swapped in between the check and the open still blocks: std has no non-blocking open); `limit`: the largest end offset the core will read (a segment's reservation, an index's size) |
-| `read_at(f, off, buf: mut []u8) bool!IoError` | any open `File`; fills `buf` whole; false past EOF (a mapped file refreshes its EOF once first) or, for a file from `open_read`, past `limit` (I13); an error when I/O fails or `f` isn't open (`NotOpen`). `OsDisk`'s mapped reads never return an error: a media error there is `SIGBUS` (§1). Copies, never a view |
+| `open_read(name, limit) ?File!IoError` | null if not found or not a regular file (a directory, link, FIFO: foreign content, as in `list`), never an error for that. `FsDisk` checks before any open (`lstat`), so a FIFO there doesn't block it (one swapped in between the check and the open still blocks: std has no non-blocking open; a link swapped in then, or before `create`'s reopen, is followed: only a hostile local user with write access to `v1/` can do either). `OsDisk`'s mapped opens (index, segments) have no such window: `open` with `O_NONBLOCK\|O_NOFOLLOW`, then `fstat` of what it opened (`S_ISREG`); `limit`: the largest end offset the core will read (a segment's reservation, an index's size) |
+| `read_at(f, off, buf: mut []u8) bool!IoError` | any open `File`; fills `buf` whole; false past `limit` for a file from `open_read` (I13); otherwise an empty read is true even past EOF on both disks, a nonempty read past EOF is false (a mapped file refreshes its EOF once first); an error when I/O fails or `f` isn't open (`NotOpen`). `OsDisk`'s mapped reads never return an error: a media error there is `SIGBUS` (§1). Copies, never a view |
 | `size(f) u64!IoError` | current size |
 | `open_write(name) File!IoError` | an existing regular file, for `write_at` and `read_at` (no `limit`; `pread`, never mapped); `NotFound` if missing or not a regular file (so the writer replaces it with `create`), never creates |
 | `create(name) File!IoError` | removes a leftover (a file, link, FIFO or empty directory; a directory with entries is `NotEmpty`), creates fresh (exclusive), then as `open_write` |

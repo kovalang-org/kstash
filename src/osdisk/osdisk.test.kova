@@ -1,0 +1,168 @@
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+import kstash::core
+
+const SEG: core::Name = core::Name.Segment{ gen: 3 }
+const IDX: core::Name = core::Name.Index{ id: 1 }
+
+// Appends the oracle's bytes `from..<to` to `name` through `d`, creating it if `from` is 0.
+fn (d: mut OsDisk)->append(name: core::Name, from: u64, to: u64, io: std::Io) !std::IoError {
+    let f: core::File
+    if from == 0 {
+        f = try d->create(name, io)
+    } else {
+        f = try d->open_write(name, io)
+    }
+    try d->write_at(f, from, expected(from, to - from), io)
+    d->close(f, io)
+}
+
+// True if `n` bytes at `off` read and are the oracle's; an error fails the test.
+fn (d: mut OsDisk)->reads_right(f: core::File, off: u64, n: u64, io: std::Io) bool {
+    var buf = List<u8>.filled(usize(n), 0)
+    return d->reads_into(f, off, mut buf, io) && buf == expected(off, n)
+}
+
+fn (d: mut OsDisk)->reads(f: core::File, off: u64, n: u64, io: std::Io) bool {
+    var buf = List<u8>.filled(usize(n), 0)
+    return d->reads_into(f, off, mut buf, io)
+}
+
+fn (d: mut OsDisk)->reads_into(f: core::File, off: u64, buf: mut []u8, io: std::Io) bool {
+    let read: bool!std::IoError = d->read_at(f, off, mut buf, io)
+    if read.error != null {
+        panic("read_at: ${read.error}")
+    }
+    return read
+}
+
+test "the index and segments read through a mapping bounded by the EOF and the limit" (
+    io: std::Io,
+) {
+    let path: String = try fs::mkdtemp(io)
+    var d = try OsDisk.open(path, io)
+    var other = try OsDisk.open(path, io)
+    testing::expect(try d->open_read(SEG, 8192, io) == null)
+    try d->append(SEG, 0, 3000, io)
+    try d->append(IDX, 0, 4096, io)
+    let seg: ?core::File = try d->open_read(SEG, 8192, io)
+    let idx: ?core::File = try d->open_read(IDX, 4096, io)
+    if seg == null || idx == null {
+        panic("not found")
+    }
+    testing::expect(d->reads_right(idx, 0, 4096, io))
+    testing::expect(d->reads_right(seg, 0, 3000, io))
+    testing::expect(!d->reads(seg, 2999, 2, io))
+    // An empty read past the EOF but within the limit is true, as through FsDisk; past the limit, false.
+    testing::expect(d->reads(seg, 5000, 0, io))
+    testing::expect(!d->reads(seg, 8193, 0, io))
+    testing::expect(try d->size(seg, io) == 3000)
+    // Appended by another handle: the next read past the EOF sees it, up to the limit.
+    try other->append(SEG, 3000, 10000, io)
+    testing::expect(d->reads_right(seg, 2999, 2, io))
+    testing::expect(d->reads_right(seg, 8000, 192, io))
+    testing::expect(!d->reads(seg, 8000, 193, io))
+    testing::expect(!d->reads(seg, u64.MAX, 1, io))
+    testing::expect(try d->size(seg, io) == 10000)
+    // Removed by another handle: the mapping still reads.
+    try other->remove(SEG, io)
+    testing::expect(d->reads_right(seg, 0, 8192, io))
+    try fs::remove_tree(path, io)
+}
+
+test "a mapped file is read-only; close unmaps it and frees its id" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    var d = try OsDisk.open(path, io)
+    try d->append(SEG, 0, 100, io)
+    let seg: ?core::File = try d->open_read(SEG, 4096, io)
+    if seg == null {
+        panic("not found")
+    }
+    testing::expect(d->write_at(seg, 0, "x", io).error == std::IoError.PermissionDenied)
+    testing::expect(d->grow(seg, 200, io).error == std::IoError.PermissionDenied)
+    testing::expect(d->sync(seg, io).error == std::IoError.PermissionDenied)
+    d->close(seg, io)
+    var buf = List<u8>.filled(1, 0)
+    testing::expect(d->read_at(seg, 0, mut buf, io).error == std::IoError.NotOpen)
+    testing::expect(d->size(seg, io).error == std::IoError.NotOpen)
+    testing::expect(d->write_at(seg, 0, "x", io).error == std::IoError.NotOpen)
+    let again: ?core::File = try d->open_read(SEG, 4096, io)
+    testing::expect(again == seg)
+    testing::expect(d->read_at(core::File{ id: 99 }, 0, mut buf, io).error == std::IoError.NotOpen)
+    d->close(core::File{ id: 99 }, io)
+    try fs::remove_tree(path, io)
+}
+
+test "the manifest and writes go through FsDisk" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    var d = try OsDisk.open(path, io)
+    let tmp: core::File = try d->create(core::Name.ManifestTmp, io)
+    try d->write_at(tmp, 0, expected(0, 64), io)
+    try d->grow(tmp, 64, io)
+    try d->sync(tmp, io)
+    d->close(tmp, io)
+    try d->rename(core::Name.ManifestTmp, core::Name.Manifest, io)
+    try d->sync_dir(io)
+    testing::expect(try fs::stat("${path}/v1/manifest", io) != null)
+    let m: ?core::File = try d->open_read(core::Name.Manifest, 64, io)
+    if m == null {
+        panic("not found")
+    }
+    testing::expect(d->reads_right(m, 0, 64, io))
+    testing::expect(!d->reads(m, 1, 64, io))
+    testing::expect(try d->size(m, io) == 64)
+    testing::expect(try d->list(io) == [core::Name.Manifest])
+    testing::expect(try d->lock_writer(0s, io))
+    var other = try OsDisk.open(path, io)
+    testing::expect(!try other->lock_writer(0s, io))
+    d->unlock_writer(io)
+    testing::expect(try other->lock_writer(0s, io))
+    try fs::remove_tree(path, io)
+}
+
+test "a FIFO, link or directory at a mapped name is missing, not a hang or an error" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    var d = try OsDisk.open(path, io)
+    try d->append(SEG, 0, 100, io)
+    let made: process::Output = try (
+        process::Command
+        .new("mkfifo", ["${path}/v1/seg.1"])
+        .run(process::Stdin.Empty, io)
+    )
+    testing::expect(made.exit == process::Exit.Exited{ code: 0 })
+    // Without `O_NONBLOCK`, the delayed writer unblocks the open after 10 s so the test fails instead of hanging.
+    var cmd = process::Command.new("sh", ["-c", "sleep 10; : > \"$1\"", "sh", "${path}/v1/seg.1"])
+    cmd.own_group = true  // Kill both the shell and sleep.
+    let start: std::Instant = time::monotonic(io)
+    var writer: process::Child = try process::Child.open(
+        cmd,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    let fifo: ?core::File!std::IoError = d->open_read(core::Name.Segment{ gen: 1 }, 4096, io)
+    let elapsed: std::Duration = time::monotonic(io) - start
+    try writer.signal(std::Signal.Kill, io)
+    try writer->wait(io)
+    testing::expect(elapsed < 5s)
+    testing::expect(fifo.error == null && fifo == null)
+    testing::expect(d->open_write(core::Name.Segment{ gen: 1 }, io).error == std::IoError.NotFound)
+    // A link to a regular file is foreign too: it isn't followed.
+    try fs::symlink("${path}/v1/seg.3", "${path}/v1/seg.2", io)
+    try fs::symlink("${path}/nowhere", "${path}/v1/index.2", io)
+    try fs::mkdir("${path}/v1/index.1", io)
+    for name in [
+        core::Name.Segment{ gen: 2 },
+        core::Name.Index{ id: 2 },
+        core::Name.Index{ id: 1 },
+    ] {
+        testing::expect(try d->open_read(name, 4096, io) == null)
+        testing::expect(d->open_write(name, io).error == std::IoError.NotFound)
+    }
+    testing::expect(try d->open_read(SEG, 4096, io) != null)
+    try fs::remove_tree(path, io)
+}
