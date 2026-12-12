@@ -1,0 +1,975 @@
+// PowerLossDisk's outcomes, each over many seeds, on hand-written file sequences.
+
+import std
+import std::fs
+import std::math
+import std::path
+import std::process
+import std::random
+import std::testing
+import std::time
+import kstash::core
+import kstash::fsdisk
+
+type Pld = PowerLossDisk<fsdisk::FsDisk>
+
+const SEEDS: u64 = 64
+const SEG1: core::Name = core::Name.Segment{ gen: 1 }
+const SEG2: core::Name = core::Name.Segment{ gen: 2 }
+const SEG3: core::Name = core::Name.Segment{ gen: 3 }
+
+// `dir` is a store's `v1/` directory: the FsDisk opens the store at its parent.
+fn open_disk(dir: String, io: std::Io) Pld!std::IoError {
+    if !dir.ends_with("/v1") {
+        panic("not a store's v1 directory: ${dir}")
+    }
+    return try Pld.open(try fsdisk::FsDisk.open(path::dirname(dir), io), dir, io)
+}
+
+fn locked_disk(dir: String, io: std::Io) Pld!std::IoError {
+    var d: Pld = try open_disk(dir, io)
+    testing::expect(try d->lock_writer(1s, io))
+    return d
+}
+
+fn filled(n: usize, b: u8) List<u8> {
+    return List<u8>.filled(n, b)
+}
+
+// A file of `bytes` at `name`, synced, its directory entry synced too.
+fn durable(d: mut Pld, name: core::Name, bytes: []u8, io: std::Io) !std::IoError {
+    let f: core::File = try d->create(name, io)
+    try d->write_at(f, 0, bytes, io)
+    try d->sync(f, io)
+    try d->sync_dir(io)
+    d->close(f, io)
+}
+
+// The file's bytes, or null if it is missing.
+fn contents(dir: String, name: core::Name, io: std::Io) ?List<u8>!std::IoError {
+    let path: String = "${dir}/${name.text()}"
+    if try fs::stat(path, io) == null {
+        return null
+    }
+    return try read_from(path, 0, io)
+}
+
+fn all(bytes: []u8, b: u8) bool {
+    for x in bytes {
+        if x != b {
+            return false
+        }
+    }
+    return true
+}
+
+// Counts how often each outcome a test names came up, to show every one is reachable.
+struct Tally {
+    seen: Map<String, u64>,
+}
+
+fn Tally.new() Tally {
+    return Tally{ seen: Map<String, u64>.new() }
+}
+
+fn (t: mut Tally)->add(outcome: String) {
+    let n: ?mut u64 = mut t.seen->get(outcome)
+    if n == null {
+        t.seen->put(outcome.clone(), 1)
+    } else {
+        n.* += 1
+    }
+}
+
+fn (t: Tally).expect_only(outcomes: []String) {
+    for e in t.seen.entries() {
+        if !outcomes.contains(e.key) {
+            panic("unexpected outcome ${e.key}: ${t.seen}")
+        }
+    }
+    for o in outcomes {
+        if !t.seen.contains(o) {
+            panic("outcome ${o} never came up: ${t.seen}")
+        }
+    }
+}
+
+// Each letter in a tally stands for exactly `ss` bytes, never a short final chunk.
+fn sectors(bytes: []u8, ss: usize) String {
+    testing::expect(bytes.len() % ss == 0)
+    var out = ""
+    var at: usize = 0
+    for at < bytes.len() {
+        let end: usize = at + ss
+        let first: u8 = bytes[at]
+        if all(bytes[at..<end], first) {
+            if first == 0 {
+                out->append("0")
+            } else {
+                out->push(first)
+            }
+        } else {
+            out->append("?")
+        }
+        at = end
+    }
+    return out
+}
+
+fn unsynced_overwrite(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, SEG1, filled(8192, 'A'), io)
+    let f: core::File = try d->open_write(SEG1, io)
+    try d->write_at(f, 0, filled(8192, 'B'), io)
+    d->unlock_writer(io)
+}
+
+test "an unsynced write is lost, kept or torn at a sector boundary" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try unsynced_overwrite(dir, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        t->add(sectors(got, 4096))
+    }
+    t.expect_only(["AA", "BB", "AB", "BA"])
+}
+
+test "a synced write is always kept" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try synced_overwrite(dir, io)
+        try power_loss(dir, seed, io)
+        testing::expect(try contents(dir, SEG1, io) == filled(12288, 'B'))
+    }
+}
+
+fn synced_overwrite(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, SEG1, filled(8192, 'A'), io)
+    let f: core::File = try d->open_write(SEG1, io)
+    try d->write_at(f, 0, filled(12288, 'B'), io)
+    try d->sync(f, io)
+    d->unlock_writer(io)
+}
+
+fn unsynced_appends(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, SEG1, filled(4096, 'A'), io)
+    let f: core::File = try d->open_write(SEG1, io)
+    try d->write_at(f, 4096, filled(4096, 'B'), io)
+    try d->grow(f, 16384, io)
+    try d->write_at(f, 8192, filled(4096, 'C'), io)
+    d->unlock_writer(io)
+}
+
+test "an unsynced append leaves one of the file's sizes, unkept bytes zero" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try unsynced_appends(dir, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        t->add(sectors(got, 4096))
+    }
+    // Sizes 4, 8, 16 KiB (the grow comes between the writes); each written sector kept or not.
+    t.expect_only(["A", "AB", "A0", "AB00", "A000", "ABC0", "A0C0"])
+}
+
+fn extending_write(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, SEG1, "", io)
+    let f: core::File = try d->open_write(SEG1, io)
+    try d->write_at(f, 0, filled(8192, 'B'), io)
+    d->unlock_writer(io)
+}
+
+test "an unsynced extending write may be cut at any sector boundary inside it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try extending_write(dir, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        t->add(sectors(got, 4096))
+    }
+    // Sizes 0, 4 and 8 KiB (writeback moves EOF a sector at a time); each sector kept or not.
+    t.expect_only(["", "0", "B", "00", "0B", "B0", "BB"])
+}
+
+// A sector holding `X` then `Y` (2 KiB each), synced; then `A` over its second half, then over
+// its first, unsynced.
+fn two_writes_one_sector(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    var old: List<u8> = filled(2048, 'X')
+    old->append(filled(2048, 'Y'))
+    try durable(mut d, SEG1, old, io)
+    let f: core::File = try d->open_write(SEG1, io)
+    try d->write_at(f, 2048, filled(2048, 'A'), io)
+    try d->write_at(f, 0, filled(2048, 'A'), io)
+    d->unlock_writer(io)
+}
+
+test "a sector takes its writes in order: a later write never without an earlier one" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try two_writes_one_sector(dir, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        t->add(sectors(got, 2048))
+    }
+    // Never `AY`: the first half's write without the second's.
+    t.expect_only(["XY", "XA", "AA"])
+}
+
+fn replace_by_rename(dir: String, sync_after: bool, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, core::Name.Manifest, "old", io)
+    try durable(mut d, core::Name.ManifestTmp, "new", io)
+    try d->rename(core::Name.ManifestTmp, core::Name.Manifest, io)
+    if sync_after {
+        try d->sync_dir(io)
+    }
+    d->unlock_writer(io)
+}
+
+fn names_now(dir: String, io: std::Io) String!std::IoError {
+    var out = ""
+    for e in try fs::readdir(dir, io) ?? List<fs::DirEntry>.new() {
+        if e.name == "write.lock" {
+            continue
+        }
+        let got: List<u8> = try read_from("${dir}/${e.name}", 0, io)
+        out->append("${e.name}=${String.over(got)} ")
+    }
+    return out
+}
+
+test "a rename is kept whole or not at all" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try replace_by_rename(dir, false, io)
+        try power_loss(dir, seed, io)
+        t->add(try names_now(dir, io))
+    }
+    t.expect_only(["manifest=new ", "manifest=old manifest.tmp=new "])
+}
+
+test "a rename followed by a directory sync is always kept" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try replace_by_rename(dir, true, io)
+        try power_loss(dir, seed, io)
+        testing::expect(try names_now(dir, io) == "manifest=new ")
+    }
+}
+
+// The file was there before the disk was used: the journal numbers it when it is removed.
+fn remove_old_file(dir: String, sync_after: bool, io: std::Io) !std::IoError {
+    try fs::mkdir(dir, io)
+    try write_file("${dir}/seg.1", "old data", io)
+    var d: Pld = try locked_disk(dir, io)
+    try d->remove(SEG1, io)
+    testing::expect(try contents(dir, SEG1, io) == null)
+    if sync_after {
+        try d->sync_dir(io)
+    }
+    d->unlock_writer(io)
+}
+
+test "a remove is undone or not" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try remove_old_file(dir, false, io)
+        try power_loss(dir, seed, io)
+        t->add(try names_now(dir, io))
+    }
+    t.expect_only(["", "seg.1=old data "])
+}
+
+test "a remove followed by a directory sync stays" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try remove_old_file(dir, true, io)
+        try power_loss(dir, seed, io)
+        testing::expect(try names_now(dir, io) == "")
+    }
+}
+
+fn create_synced_data(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    let f: core::File = try d->create(SEG2, io)
+    try d->write_at(f, 0, "data", io)
+    try d->sync(f, io)
+    d->unlock_writer(io)
+}
+
+test "a create not followed by a directory sync may vanish with its synced data" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try create_synced_data(dir, io)
+        try power_loss(dir, seed, io)
+        t->add(try names_now(dir, io))
+    }
+    t.expect_only(["", "seg.2=data "])
+}
+
+// `seg.1` durable with `A`, overwritten with `B` unsynced, then created anew over and written
+// with `C`, unsynced: the remove and the create since the last directory sync keep a prefix.
+fn create_over_unsynced(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    try durable(mut d, SEG1, filled(4096, 'A'), io)
+    let old: core::File = try d->open_write(SEG1, io)
+    try d->write_at(old, 0, filled(4096, 'B'), io)
+    d->close(old, io)
+    let f: core::File = try d->create(SEG1, io)
+    try d->write_at(f, 0, filled(4096, 'C'), io)
+    d->unlock_writer(io)
+}
+
+test "a create over a leftover: the removed file comes back with its unsynced data, or the new one" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try create_over_unsynced(dir, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            t->add("-")
+        } else {
+            t->add(sectors(got, 4096))
+        }
+    }
+    // Neither kept: the old file, `A` or `B`; the remove only: none; both: the new file, empty,
+    // zero or `C`.
+    t.expect_only(["A", "B", "-", "", "0", "C"])
+}
+
+fn creates_in_order(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    for name in [SEG1, SEG2, SEG3] {
+        let f: core::File = try d->create(name, io)
+        try d->write_at(f, 0, "x", io)
+        try d->sync(f, io)
+    }
+    d->unlock_writer(io)
+}
+
+test "directory changes since the last directory sync keep a prefix, in order" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try creates_in_order(dir, io)
+        try power_loss(dir, seed, io)
+        t->add(try names_now(dir, io))
+    }
+    t.expect_only(["", "seg.1=x ", "seg.1=x seg.2=x ", "seg.1=x seg.2=x seg.3=x "])
+}
+
+// Unsynced data written under one name, renamed (durably) to another: the data follows the file.
+fn write_then_rename(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    let f: core::File = try d->create(SEG1, io)
+    try d->sync_dir(io)
+    try d->write_at(f, 0, filled(4096, 'A'), io)
+    try d->rename(SEG1, SEG2, io)
+    try d->sync_dir(io)
+    try d->write_at(f, 4096, filled(4096, 'B'), io)
+    d->unlock_writer(io)
+}
+
+test "data follows a file across a rename" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try write_then_rename(dir, io)
+        try power_loss(dir, seed, io)
+        testing::expect(try contents(dir, SEG1, io) == null)
+        let got: ?List<u8> = try contents(dir, SEG2, io)
+        if got == null {
+            panic("a durable rename was lost")
+        }
+        t->add(sectors(got, 4096))
+    }
+    t.expect_only(["", "A", "0", "AB", "A0", "0B", "00"])
+}
+
+test "sectors of 512 bytes tear at 512" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try Config{ sector: 512, .. }.save(io)
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        var d: Pld = try locked_disk(dir, io)
+        try durable(mut d, SEG1, filled(1024, 'A'), io)
+        let f: core::File = try d->open_write(SEG1, io)
+        try d->write_at(f, 0, filled(1024, 'B'), io)
+        d->unlock_writer(io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        t->add(sectors(got, 512))
+    }
+    t.expect_only(["AA", "BB", "AB", "BA"])
+}
+
+// The journal's records, as a fresh reader sees them.
+fn journal_records(io: std::Io) List<Parsed>!std::IoError {
+    let bytes: List<u8> = try read_from(JOURNAL_PATH, 0, io)
+    return parse_records(bytes, 0, 0)
+}
+
+test "a journal append cut short by a kill ends the journal; the next holder appends after it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        var first: Pld = try locked_disk(dir, io)
+        try durable(mut first, SEG1, filled(4096, 'A'), io)
+        first->unlock_writer(io)
+        let good: List<Parsed> = try journal_records(io)
+        let end: u64 = good[good.len() - 1].end
+        // A write of `Z`s whose append was cut short: half the record, or all but its check.
+        let torn: List<u8> = Rec.Write{ file: 1, off: 0, bytes: filled(4096, 'Z') }.encode(
+            u64(good.len()),
+        )
+        let cut: usize = torn.len() / 2 + usize(seed % 2) * (torn.len() / 2 - TRAILER)
+        var j = try fs::RandomAccessFile.open(JOURNAL_PATH, fs::IfMissing.Fail, io)
+        try j->write_at(end, torn[..<cut], io)
+        testing::expect((try journal_records(io)).len() == good.len())
+
+        var second: Pld = try locked_disk(dir, io)
+        let f: core::File = try second->open_write(SEG1, io)
+        try second->write_at(f, 0, filled(4096, 'B'), io)
+        second->unlock_writer(io)
+        let after: List<Parsed> = try journal_records(io)
+        testing::expect(after.len() > good.len())
+        testing::expect(after[good.len() - 1].end == end)
+
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        testing::expect(got.len() == 4096)
+        t->add(sectors(got, 4096))
+    }
+    // Never `Z`: the cut-short record is not redone.
+    t.expect_only(["A", "B"])
+}
+
+test "the power loss clears the journal and the removed files it kept" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try remove_old_file("/s/v1", false, io)
+    testing::expect(try fs::stat(JOURNAL_PATH, io) != null)
+    try power_loss("/s/v1", 1, io)
+    testing::expect(try fs::stat(JOURNAL_PATH, io) == null)
+    testing::expect(try fs::stat(DEAD_DIR, io) == null)
+}
+
+// A simulated process: opens the disk on `args[1]`, takes the lock and does `args[2]` to `seg.1`.
+// Exit 0, or 2 + the error's position in `CAUSES` if the step failed.
+fn actor(args: []String, io: std::Io) u8!std::IoError {
+    var d: Pld = try open_disk(args[1], io)
+    testing::expect(try d->lock_writer(1s, io))
+    let r: !std::IoError = act(mut d, args[2], io)
+    if r.error != null {
+        return 2 + u8(CAUSES.index_of(r.error) ?? 9)
+    }
+    return 0
+}
+
+const CAUSES: [2]std::IoError = [std::IoError.NoSpace, std::IoError.Device]
+
+fn act(d: mut Pld, step: String, io: std::Io) !std::IoError {
+    match step {
+        "write" => {
+            let f: core::File = try d->open_write(SEG1, io)
+            try d->write_at(f, 0, "new!", io)
+        }
+        "grow" => {
+            let f: core::File = try d->open_write(SEG1, io)
+            try d->grow(f, 10000, io)
+        }
+        "create" => {
+            let f: core::File = try d->create(SEG2, io)
+            d->close(f, io)
+        }
+        "recreate" => {
+            let f: core::File = try d->create(SEG1, io)
+            d->close(f, io)
+        }
+        "rename" => try d->rename(SEG1, SEG2, io)
+        "replace" => try d->rename(SEG2, SEG1, io)
+        "remove" => try d->remove(SEG1, io)
+        "write-sync" => {
+            let f: core::File = try d->open_write(SEG1, io)
+            try d->write_at(f, 0, filled(8192, 'B'), io)
+            try d->sync(f, io)
+        }
+        "rename-sync-dir" => {
+            try d->rename(SEG1, SEG2, io)
+            try d->sync_dir(io)
+        }
+        "loop" => try churn(mut d, io)
+        _ => panic("unknown step ${step}")
+    }
+}
+
+// Creates, writes, syncs, renames, grows and removes until killed. Each file gets one letter, so
+// any power loss leaves each file that letter and zeros.
+fn churn(d: mut Pld, io: std::Io) !std::IoError {
+    var i: u64 = 0
+    for {
+        let b: u8 = 'a' + u8(i % 26)
+        let f: core::File = try d->create(SEG1, io)
+        try d->write_at(f, 0, filled(5000, b), io)
+        try d->sync(f, io)
+        try d->rename(SEG1, SEG2, io)
+        try d->write_at(f, 5000, filled(100, b), io)
+        if i % 2 == 1 {
+            try d->grow(f, 9000, io)
+        }
+        if i % 3 == 0 {
+            try d->sync_dir(io)
+        }
+        d->close(f, io)
+        if i % 4 == 3 {
+            try d->remove(SEG2, io)
+        }
+        i += 1
+    }
+}
+
+// What `seg.1` and `seg.2` hold: `-` for missing.
+fn segs(dir: String, io: std::Io) String!std::IoError {
+    var out = ""
+    for name in [SEG1, SEG2] {
+        let got: ?List<u8> = try contents(dir, name, io)
+        if got == null {
+            out->append("- ")
+        } else {
+            out->append(
+                "${String.over(got).len()}:${String.over(got[..<math::min(4, got.len())])} ",
+            )
+        }
+    }
+    return out
+}
+
+fn spawn_actor(dir: String, step: String, io: std::Io) process::Child!std::IoError {
+    return try process::Child.open(
+        process::Command.new("/work/actor", [dir, step]),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+}
+
+// Runs `step` in a child that pauses at its `pause`-th mutation, and kills it there.
+fn killed_at(dir: String, step: String, pause: u64, io: std::Io) !std::IoError {
+    try Config{ pause: pause, .. }.save(io)
+    var child: process::Child = try spawn_actor(dir, step, io)
+    try time::sleep(1min, io)
+    try child.signal(std::Signal.Kill, io)
+    testing::expect(try child->wait(io) == process::Exit.Killed{ signal: std::Signal.Kill })
+    try Config{ .. }.save(io)
+}
+
+// A step and the mutation it is killed at, `seg.1` holding "old!" before: what the disk holds
+// once that mutation's record is journaled and not done, and after the next holder's redo.
+struct Step {
+    name: String,
+    pause: u64 = 1,
+    before: String,
+    after: String,
+}
+
+test "a holder killed after journaling: the next lock holder redoes the record, the disk agrees" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    let steps: [7]Step = [
+        Step{ name: "write", before: "4:old! - ", after: "4:new! - ", .. },
+        Step{ name: "grow", before: "4:old! - ", after: "10000:old! - ", .. },
+        Step{ name: "create", before: "4:old! - ", after: "4:old! 0: ", .. },
+        // Create over a leftover: its remove, then the create.
+        Step{ name: "recreate", before: "4:old! - ", after: "- - ", .. },
+        Step{ name: "recreate", pause: 2, before: "- - ", after: "0: - " },
+        Step{ name: "rename", before: "4:old! - ", after: "- 4:old! ", .. },
+        Step{ name: "remove", before: "4:old! - ", after: "- - ", .. },
+    ]
+    for i, s in steps {
+        let dir: String = "/r${i}/v1"
+        try fs::mkdir(dir, io)
+        try write_file("${dir}/seg.1", "old!", io)
+        try killed_at(dir, s.name, s.pause, io)
+        testing::expect(try segs(dir, io) == s.before)
+        var d: Pld = try locked_disk(dir, io)
+        testing::expect(try segs(dir, io) == s.after)
+        // Redoing again changes nothing.
+        d->unlock_writer(io)
+        testing::expect(try d->lock_writer(1s, io))
+        testing::expect(try segs(dir, io) == s.after)
+        d->unlock_writer(io)
+        // The journal agrees with the disk: with every change kept, a power loss changes nothing.
+        try power_loss_keeping_all(dir, io)
+        testing::expect(try segs(dir, io) == s.after)
+    }
+}
+
+// A power loss after a directory sync and a sync of every file the journal knows keeps everything.
+fn power_loss_keeping_all(dir: String, io: std::Io) !std::IoError {
+    var d: Pld = try locked_disk(dir, io)
+    for name in [SEG1, SEG2] {
+        // Synced through a handle open to write: FsDisk syncs no other.
+        let f: core::File!std::IoError = d->open_write(name, io)
+        if f.error == std::IoError.NotFound {
+            continue
+        }
+        if f.error != null {
+            return f.error
+        }
+        try d->sync(f, io)
+        d->close(f, io)
+    }
+    try d->sync_dir(io)
+    d->unlock_writer(io)
+    try power_loss(dir, 7, io)
+}
+
+test "a timeout at the pause after journaling a write panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: write_at failed after its record: timed out" {
+    let io: std::Io = sim.io()
+    try fs::mkdir("/s/v1", io)
+    try write_file("/s/v1/seg.1", "AAAA", io)
+    try Config{ pause: 1, .. }.save(io)
+    var d: Pld = try locked_disk("/s/v1", io)
+    let f: core::File = try d->open_write(SEG1, io)
+    // Returning TimedOut would let a write of "X" become the last record. Redo would then
+    // leave "XAAA" on disk, though the journal says "XBBB".
+    try d->write_at(f, 0, "BBBB", io.within(1s))
+}
+
+test "cancellation at the pause prevents later mutations even through a live io" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try Config{ pause: 1, .. }.save(io)
+    var d: Pld = try locked_disk("/s/v1", io)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect(d->create(SEG1, io.until(stop.after(1s))).error == std::IoError.Cancelled)
+    testing::expect(try contents("/s/v1", SEG1, io) == null)
+    testing::expect(d->create(SEG2, io).error == std::IoError.Cancelled)
+    d->unlock_writer(io)
+    var next: Pld = try locked_disk("/s/v1", io)
+    testing::expect(try names_now("/s/v1", io) == "seg.1= ")
+    next->unlock_writer(io)
+}
+
+test "a failed file sync leaves the journal unchanged" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d: Pld = try locked_disk("/s/v1", io)
+    let f: core::File = try d->create(SEG1, io)
+    try d->write_at(f, 0, "data", io)
+    let reader: ?core::File = try d->open_read(SEG1, 4, io)
+    if reader == null {
+        panic("the file just written is missing")
+    }
+    let before: usize = (try journal_records(io)).len()
+    testing::expect(d->sync(reader, io).error == std::IoError.PermissionDenied)
+    testing::expect((try journal_records(io)).len() == before)
+}
+
+test "a failed directory sync leaves the journal unchanged" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d: Pld = try locked_disk("/s/v1", io)
+    let f: core::File = try d->create(SEG1, io)
+    d->close(f, io)
+    let before: usize = (try journal_records(io)).len()
+    try fs::rename("/s/v1", "/s/away", io)
+    testing::expect(d->sync_dir(io).error == std::IoError.NotFound)
+    try fs::rename("/s/away", "/s/v1", io)
+    testing::expect((try journal_records(io)).len() == before)
+}
+
+test "a sync cut short by a kill makes nothing durable" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try fs::mkdir(dir, io)
+        try write_file("${dir}/seg.1", filled(8192, 'A'), io)
+        // Killed at the sync, after the write.
+        try killed_at(dir, "write-sync", 2, io)
+        try power_loss(dir, seed, io)
+        let got: ?List<u8> = try contents(dir, SEG1, io)
+        if got == null {
+            panic("a synced file vanished")
+        }
+        testing::expect(got.len() == 8192)
+        t->add(sectors(got, 4096))
+    }
+    t.expect_only(["AA", "BB", "AB", "BA"])
+}
+
+test "a directory sync cut short by a kill makes nothing durable" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    var t = Tally.new()
+    for seed in 0..<SEEDS {
+        let dir: String = "/s${seed}/v1"
+        try fs::mkdir(dir, io)
+        try write_file("${dir}/seg.1", "old!", io)
+        // Killed at the directory sync, after the rename.
+        try killed_at(dir, "rename-sync-dir", 2, io)
+        try power_loss(dir, seed, io)
+        t->add(try names_now(dir, io))
+    }
+    t.expect_only(["seg.1=old! ", "seg.2=old! "])
+}
+
+// Every byte zero or one letter.
+fn one_letter(bytes: []u8) bool {
+    var letter: u8 = 0
+    for x in bytes {
+        if x != 0 && letter == 0 {
+            letter = x
+        }
+        if x != 0 && x != letter {
+            return false
+        }
+    }
+    return true
+}
+
+test "a holder killed anywhere: the next holder's redo leaves the disk as the journal says" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    var rng = random::PredictableGenerator.new(13)
+    for round in 0..<u64(32) {
+        let dir: String = "/k${round}/v1"
+        try fs::mkdir(dir, io)
+        var child: process::Child = try spawn_actor(dir, "loop", io)
+        // The child runs while the parent reaches the world: the kill lands at a seeded point.
+        for _ in 0..<rng->below(u64(3000)) {
+            try fs::stat("/", io)
+        }
+        try child.signal(std::Signal.Kill, io)
+        testing::expect(try child->wait(io) == process::Exit.Killed{ signal: std::Signal.Kill })
+        var d: Pld = try locked_disk(dir, io)
+        let held: String = try names_now(dir, io)
+        d->unlock_writer(io)
+        if round % 2 == 0 {
+            try power_loss_keeping_all(dir, io)
+            testing::expect(try names_now(dir, io) == held)
+        } else {
+            try power_loss(dir, round, io)
+        }
+        for e in try fs::readdir(dir, io) ?? List<fs::DirEntry>.new() {
+            testing::expect(one_letter(try read_from("${dir}/${e.name}", 0, io)))
+        }
+    }
+}
+
+test "a fault fails the n-th call of its kind and does nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var faults = List<Fault>.new()
+    faults->push(Fault{ op: Op.WriteAt, nth: 2, cause: std::IoError.NoSpace, .. })
+    faults->push(Fault{ op: Op.LockWriter, nth: 1, cause: std::IoError.Device, .. })
+    faults->push(Fault{ op: Op.ReadAt, nth: 1, count: 2, cause: std::IoError.Device })
+    try Config{ faults: faults, .. }.save(io)
+    var d: Pld = try open_disk("/s/v1", io)
+    testing::expect(d->lock_writer(1s, io).error == std::IoError.Device)
+    testing::expect(try d->lock_writer(1s, io))
+    let f: core::File = try d->create(SEG1, io)
+    try d->write_at(f, 0, "one", io)
+    let before: usize = (try journal_records(io)).len()
+    testing::expect(d->write_at(f, 3, "two", io).error == std::IoError.NoSpace)
+    testing::expect((try journal_records(io)).len() == before)
+    testing::expect(try contents("/s/v1", SEG1, io) == List<u8>.from("one"))
+    try d->write_at(f, 3, "three", io)
+    testing::expect(try contents("/s/v1", SEG1, io) == List<u8>.from("onethree"))
+    var buf: [3]u8 = [0, 0, 0]
+    testing::expect(d->read_at(f, 0, mut buf, io).error == std::IoError.Device)
+    testing::expect(d->read_at(f, 0, mut buf, io).error == std::IoError.Device)
+    testing::expect(try d->read_at(f, 0, mut buf, io))
+    testing::expect(String.over(buf) == "one")
+    testing::expect(!(try d->read_at(f, 6, mut buf, io)))
+}
+
+test "a child process sees the faults in the config" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    try fs::mkdir("/s/v1", io)
+    try write_file("/s/v1/seg.1", "old!", io)
+    var faults = List<Fault>.new()
+    faults->push(Fault{ op: Op.WriteAt, nth: 1, cause: std::IoError.NoSpace, .. })
+    try Config{ faults: faults, .. }.save(io)
+    var child: process::Child = try spawn_actor("/s/v1", "write", io)
+    testing::expect(try child->wait(io) == process::Exit.Exited{ code: 2 })
+    testing::expect(try segs("/s/v1", io) == "4:old! - ")
+}
+
+test "taking an already held writer lock cannot drop it on a timeout" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d: Pld = try locked_disk("/s/v1", io)
+    var other: Pld = try open_disk("/s/v1", io)
+    let io_expired: std::Io = io.within(1s)
+    try time::sleep(2s, io)
+    let again: bool!std::IoError = d->lock_writer(1s, io_expired)
+    testing::expect(!(try other->lock_writer(0s, io)))
+    testing::expect(again.error == null && again)
+    d->unlock_writer(io)
+    testing::expect(try other->lock_writer(1s, io))
+}
+
+test "a mutation without the writer lock panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: create without the writer lock" {
+    let io: std::Io = sim.io()
+    var d: Pld = try open_disk("/s/v1", io)
+    let f: core::File = try d->create(SEG1, io)
+    d->close(f, io)
+}
+
+test "a Bind after an unlocked open lets the handle follow a rename before its first write" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("/s/v1", io)
+    try write_file("/s/v1/seg.1", "old!", io)
+    var d: Pld = try open_disk("/s/v1", io)
+    let f: core::File = try d->open_write(SEG1, io)
+    var other: Pld = try locked_disk("/s/v1", io)
+    try other->rename(SEG1, SEG2, io)
+    other->unlock_writer(io)
+    testing::expect(try d->lock_writer(1s, io))
+    try d->write_at(f, 0, "new!", io)
+    testing::expect(try segs("/s/v1", io) == "- 4:new! ")
+}
+
+test "a Bind racing an unlocked open cannot number the replacement as the old file" (
+    sim: testing::World,
+) panics "PowerLossDisk: write through a handle whose name was replaced since it was opened" {
+    let io: std::Io = sim.io()
+    try fs::mkdir("/s/v1", io)
+    try write_file("/s/v1/seg.1", "old!", io)
+    var d: Pld = try open_disk("/s/v1", io)
+    // Interleave another writer between open_write's journal snapshot and the actual open.
+    try d->before_open(io)
+    var other: Pld = try locked_disk("/s/v1", io)
+    try other->rename(SEG1, SEG2, io)
+    try durable(mut other, SEG1, "new!", io)
+    other->unlock_writer(io)
+    let f: core::File = try d.inner->open_write(SEG1, io)
+    try d->opened(f, SEG1.text(), io)
+    testing::expect(try d->lock_writer(1s, io))
+    // This would write seg.1 but journal the write for seg.2.
+    try d->write_at(f, 0, "bad!", io)
+}
+
+test "a write through a handle whose name was replaced since it was opened panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: write through a handle whose name was replaced since it was opened" {
+    let io: std::Io = sim.io()
+    var d: Pld = try locked_disk("/s/v1", io)
+    try durable(mut d, SEG1, "one", io)
+    try durable(mut d, SEG2, "two", io)
+    d->unlock_writer(io)
+    // Opened without the lock: numbered at the first write, by the name, if it hasn't changed.
+    let one: core::File = try d->open_write(SEG1, io)
+    let two: core::File = try d->open_write(SEG2, io)
+    testing::expect(try d->lock_writer(1s, io))
+    try d->write_at(one, 0, "ONE", io)
+    testing::expect(try contents("/s/v1", SEG1, io) == List<u8>.from("ONE"))
+    try d->rename(SEG1, SEG2, io)
+    try d->write_at(two, 0, "TWO", io)
+}
+
+test "a write through a handle opened before the redo replaced its name panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: write through a handle whose name was replaced since it was opened" {
+    let io: std::Io = sim.io()
+    sim.set_program("/work/actor", actor)
+    try fs::mkdir("/s/v1", io)
+    try write_file("/s/v1/seg.1", "old!", io)
+    try write_file("/s/v1/seg.2", "new!", io)
+    // The rename of `seg.2` over `seg.1` journaled, not done: the last good record.
+    try killed_at("/s/v1", "replace", 1, io)
+    testing::expect(try segs("/s/v1", io) == "4:old! 4:new! ")
+    var d: Pld = try open_disk("/s/v1", io)
+    let old: core::File = try d->open_write(SEG1, io)
+    testing::expect(try d->lock_writer(1s, io))
+    testing::expect(try segs("/s/v1", io) == "4:new! - ")
+    try d->write_at(old, 0, "bad!", io)
+}
+
+test "a power loss with the writer lock held panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: power_loss while a process holds the writer lock" {
+    let io: std::Io = sim.io()
+    var d: Pld = try locked_disk("/s/v1", io)
+    try power_loss("/s/v1", 1, io)
+    d->unlock_writer(io)
+}
+
+test "a power loss with another sector size than the journal's panics" (
+    sim: testing::World,
+) panics "PowerLossDisk: the journal is of /s/v1, 4096-byte sectors; not /s/v1, 512" {
+    let io: std::Io = sim.io()
+    try unsynced_overwrite("/s/v1", io)
+    try Config{ sector: 512, .. }.save(io)
+    try power_loss("/s/v1", 1, io)
+}

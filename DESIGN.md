@@ -546,22 +546,40 @@ hit with no shared state: right bytes or a miss.
    ≥ 10,000 seeds.
 4. **PowerLossDisk** (test-only, wraps `FsDisk`). Simulated processes share the disk but no memory, so its record
    lives on the simulated disk, in `/plj/journal`, appended only by the writer-lock holder (I5: that is every
-   mutation; the directory and `write.lock` creations are outside it). Each journal record: `u32 kind, u32 len,
-   u64 seq, payload, u64 check` (check as a record's); a record that fails its check ends the journal (a killed
-   process's append may be cut short), and the next lock holder appends after the last good one. The record is
-   written before the mutation it describes, and on taking the lock the disk first redoes the last good record:
-   every kind is idempotent (write, grow, sync, create if missing, rename if the source exists, remove), so the
-   journal always matches the disk.
-   - kinds: `Base { file, sector, bytes }` (a sector's content before its first unsynced write), `Write { file,
-     off, bytes }`, `Grow { file, size }`, `Sync { file }`, `Create { name, file }`, `Rename { from, to, file,
-     replaced }`, `Remove { name, file }` (the file is moved to `/plj/dead/<file>`, not deleted), `SyncDir`. Files
-     are numbered by the disk (inode-like), so data follows renames.
-   - `power_loss(seed)`, run by the parent with every process dead: each sector with unsynced writes takes one of
-     its versions (synced base, or after any of its writes, chosen independently: reordering and tearing at sector
-     granularity); each file one of its sizes since its last sync (bytes past it gone, never-kept bytes below it
-     zero); directory changes since the last `SyncDir` keep a seeded prefix (Linux file systems commit metadata in
-     order; a rename is whole or absent); dropped creates vanish with their data, dropped removes come back. The
-     result is written over the simulated files, the journal cleared. Sector size 4 KiB, or 512 B by option.
+   mutation; the directory and `write.lock` creations are outside it). Each journal record: `u32 kind, u32 len, u64
+   seq, payload, u64 check` (check as a record's, over header and payload zero-padded to 32 bytes; written last); a
+   record cut short, failing its check or out of sequence ends the journal (a killed process's append), and the next
+   lock holder appends after the last good one. A change's records are written before the change, and the change
+   completes before the next record is written, so only the last good record can be undone; on taking the lock, and in
+   `power_loss`, the disk redoes it (every kind is idempotent: write, grow, create if missing, rename if the source
+   exists, remove if present). A change that fails after its record is written panics (the journal would no longer
+   match the disk), except when the process is being killed (`Cancelled`): the next lock holder's redo finishes it;
+   every later mutation of that process fails so too. `Sync` and `SyncDir` are written after the call returns: a sync
+   cut short by a kill makes nothing durable.
+   - kinds: `Begin { dir, sector }` (first: the store directory and sector size; a disk or `power_loss` for another
+     panics), `Bind { name, file, size }` (numbers a file that predates the journal, durable at `size` bytes; written
+     when the journal first names it), `Base { file, sector, bytes }` (the sector's bytes below EOF before its first
+     write since the file's last sync; shorter at EOF, the rest zero), `Write { file, off, bytes }`,
+     `Grow { file, size }`, `Sync { file }`, `Create { name, file }`, `Rename { from, to, file, replaced }`,
+     `Remove { name, file }`, `SyncDir`. Files are numbered by the disk (inode-like). A handle opened without the
+     lock is numbered by name at its first mutation unless a `Bind` numbers it earlier. Only a `Bind` known to follow
+     the open can number the handle: one racing the open may name a file already replaced. Once numbered, its data
+     follows the file across renames. If still unnumbered, the mutation panics if a record changed the name at or after
+     the last good record seen before the open. A write to a removed file always panics. A file that a remove or a
+     rename's replace takes away is first copied to `/plj/dead/<file>` (std has no hard link); then the wrapped disk
+     makes the change.
+   - `power_loss(seed)`, run by the parent with every process dead (it panics if `write.lock` is held): each sector
+     with unsynced writes takes one of its versions (synced base, or after any prefix of its writes, chosen
+     independently: reordering and tearing at sector granularity); each file one of its sizes since its last sync
+     (the synced size, each size a write or grow set, or any sector boundary inside an extending write: writeback
+     moves EOF a page at a time), bytes past it gone, never-kept bytes below it zero; directory changes since the
+     last `SyncDir` keep a seeded prefix (ext4 and xfs commit metadata in order; a rename is whole or absent);
+     dropped creates vanish with their data, dropped removes come back. The result is written over the simulated
+     files, the journal cleared. Sector size 4 KiB, or 512 B by option.
+   - Not modelled: a kill never tears a write (power loss makes the same states; real kills in 5); a fault fails
+     its call whole (no short write, no pages dropped by a failed fsync); an fsync making its own file's name
+     durable ahead of earlier directory changes (btrfs, ext4 `fast_commit`: 7); losing `v1/` or `write.lock`;
+     stale blocks in place of lost data.
    - Checks after each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
    - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
 5. **Real OS** (`cmd/kstash`, scripts): ported from the prototype's suites: crash loop (random `kill -9` and kills

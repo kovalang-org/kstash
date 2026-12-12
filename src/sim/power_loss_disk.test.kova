@@ -1,0 +1,1371 @@
+// PowerLossDisk: a disk wrapper that records every mutation in a journal on the simulated disk, so a
+// test can later cut the power: keep, drop or tear each unsynced change by seed (`DESIGN.md` §16.4).
+//
+// Simulated processes share the disk but no memory, so the record lives in files under `/plj`:
+// `journal` (appended only by the writer-lock holder, I5), `dead/<file>` (copies of removed or
+// replaced files, kept so a power loss can bring them back) and `config` (sector size, faults, a
+// pause).
+
+import std
+import std::fs
+import std::math
+import std::random
+import std::time
+import kstash::core
+
+const PLJ_DIR: String = "/plj"
+const JOURNAL_PATH: String = "/plj/journal"
+const DEAD_DIR: String = "/plj/dead"
+const CONFIG_PATH: String = "/plj/config"
+const HEADER: usize = 16
+const TRAILER: usize = 8
+
+// A journal record. A change's records are written before the change (`Sync` and `SyncDir` after
+// it). Files are numbered by this disk (from 1, like inodes) so data follows renames; 0 means none.
+enum Rec {
+    // A sector's content before its first write since the file's last sync; bytes past the
+    // end of `bytes` (up to the sector size) are zero.
+    Base {
+        file: u64,
+        sector: u64,
+        bytes: List<u8>,
+    },
+    Write {
+        file: u64,
+        off: u64,
+        bytes: List<u8>,
+    },
+    Grow {
+        file: u64,
+        size: u64,
+    },
+    Sync {
+        file: u64,
+    },
+    Create {
+        name: String,
+        file: u64,
+    },
+    Rename {
+        from: String,
+        to: String,
+        file: u64,
+        replaced: u64,
+    },
+    Remove {
+        name: String,
+        file: u64,
+    },
+    SyncDir,
+    // Numbers a file that was there before the journal named it (durable, `size` bytes long).
+    Bind {
+        name: String,
+        file: u64,
+        size: u64,
+    },
+    // The journal's first record: the store directory and sector size it was written for.
+    Begin {
+        dir: String,
+        sector: u64,
+    },
+}
+
+fn (r: Rec).kind() u32 {
+    match r {
+        Rec.Base => return 1
+        Rec.Write => return 2
+        Rec.Grow => return 3
+        Rec.Sync => return 4
+        Rec.Create => return 5
+        Rec.Rename => return 6
+        Rec.Remove => return 7
+        Rec.SyncDir => return 8
+        Rec.Bind => return 9
+        Rec.Begin => return 10
+    }
+}
+
+fn put_u32(b: mut List<u8>, x: u32) {
+    b->append(u32.to_little_endian(x))
+}
+
+fn put_u64(b: mut List<u8>, x: u64) {
+    b->append(u64.to_little_endian(x))
+}
+
+fn put_bytes(b: mut List<u8>, bytes: []u8) {
+    put_u32(mut b, u32(bytes.len()))
+    b->append(bytes)
+}
+
+// Header (`u32 kind, u32 len, u64 seq`), payload, `u64 check` over both.
+fn (r: Rec).encode(seq: u64) List<u8> {
+    var p = List<u8>.new()
+    match r {
+        Rec.Base => {
+            put_u64(mut p, r.file)
+            put_u64(mut p, r.sector)
+            put_bytes(mut p, r.bytes)
+        }
+        Rec.Write => {
+            put_u64(mut p, r.file)
+            put_u64(mut p, r.off)
+            put_bytes(mut p, r.bytes)
+        }
+        Rec.Grow => {
+            put_u64(mut p, r.file)
+            put_u64(mut p, r.size)
+        }
+        Rec.Sync => put_u64(mut p, r.file)
+        Rec.Create => {
+            put_bytes(mut p, r.name)
+            put_u64(mut p, r.file)
+        }
+        Rec.Rename => {
+            put_bytes(mut p, r.from)
+            put_bytes(mut p, r.to)
+            put_u64(mut p, r.file)
+            put_u64(mut p, r.replaced)
+        }
+        Rec.Remove => {
+            put_bytes(mut p, r.name)
+            put_u64(mut p, r.file)
+        }
+        Rec.SyncDir => {}
+        Rec.Bind => {
+            put_bytes(mut p, r.name)
+            put_u64(mut p, r.file)
+            put_u64(mut p, r.size)
+        }
+        Rec.Begin => {
+            put_bytes(mut p, r.dir)
+            put_u64(mut p, r.sector)
+        }
+    }
+    var b = List<u8>.new()
+    put_u32(mut b, r.kind())
+    put_u32(mut b, u32(p.len()))
+    put_u64(mut b, seq)
+    b->append(own p)
+    let check: u64 = record_check(b)
+    put_u64(mut b, check)
+    return b
+}
+
+// `check64` over a record's header and payload, zero-padded to the 32-byte head it takes (the
+// header holds the length, so the padding is unambiguous).
+fn record_check(b: []u8) u64 {
+    if b.len() >= 32 {
+        return core::check64(b[..<32], b[32..])
+    }
+    var head: List<u8> = List<u8>.filled(32, 0)
+    head[..<b.len()] = b
+    return core::check64(head, [])
+}
+
+// A read position in a payload; `ok` turns false at the first read past its end.
+struct Cursor {
+    pos: usize,
+    ok: bool,
+}
+
+fn (c: mut Cursor)->u64_of(b: []u8) u64 {
+    if !c.ok || b.len() - c.pos < 8 {
+        c.ok = false
+        return 0
+    }
+    c.pos += 8
+    return u64.from_little_endian(b[(c.pos - 8)..<c.pos])
+}
+
+fn (c: mut Cursor)->bytes_of(b: []u8) List<u8> {
+    if !c.ok || b.len() - c.pos < 4 {
+        c.ok = false
+        return List<u8>.new()
+    }
+    let n: usize = usize(u32.from_little_endian(b[c.pos..<(c.pos + 4)]))
+    c.pos += 4
+    if b.len() - c.pos < n {
+        c.ok = false
+        return List<u8>.new()
+    }
+    c.pos += n
+    return b[(c.pos - n)..<c.pos].clone()
+}
+
+fn (c: mut Cursor)->text_of(b: []u8) String {
+    return String.from(c->bytes_of(b))
+}
+
+// The record a verified payload spells, or null if it doesn't parse whole.
+fn Rec.decode(kind: u32, p: []u8) ?Rec {
+    var c = Cursor{ pos: 0, ok: true }
+    let r: Rec
+    match kind {
+        1 => r = Rec.Base{ file: c->u64_of(p), sector: c->u64_of(p), bytes: c->bytes_of(p) }
+        2 => r = Rec.Write{ file: c->u64_of(p), off: c->u64_of(p), bytes: c->bytes_of(p) }
+        3 => r = Rec.Grow{ file: c->u64_of(p), size: c->u64_of(p) }
+        4 => r = Rec.Sync{ file: c->u64_of(p) }
+        5 => r = Rec.Create{ name: c->text_of(p), file: c->u64_of(p) }
+        6 => {
+            r = Rec.Rename{
+                from: c->text_of(p),
+                to: c->text_of(p),
+                file: c->u64_of(p),
+                replaced: c->u64_of(p),
+            }
+        }
+        7 => r = Rec.Remove{ name: c->text_of(p), file: c->u64_of(p) }
+        8 => r = Rec.SyncDir
+        9 => r = Rec.Bind{ name: c->text_of(p), file: c->u64_of(p), size: c->u64_of(p) }
+        10 => r = Rec.Begin{ dir: c->text_of(p), sector: c->u64_of(p) }
+        _ => return null
+    }
+    if !c.ok || c.pos != p.len() {
+        return null
+    }
+    return r
+}
+
+// A record read back from the journal, and the offsets of its start and just past it.
+struct Parsed {
+    rec: Rec,
+    start: u64,
+    end: u64,
+}
+
+// The good records of `bytes` (journal bytes from offset `at`, the next record's seq `seq`):
+// the first that is cut short, fails its check or is out of sequence ends the journal.
+fn parse_records(bytes: []u8, at: u64, seq: u64) List<Parsed> {
+    var out = List<Parsed>.new()
+    var pos: usize = 0
+    var next: u64 = seq
+    for bytes.len() - pos >= HEADER + TRAILER {
+        let kind: u32 = u32.from_little_endian(bytes[pos..<(pos + 4)])
+        let len: usize = usize(u32.from_little_endian(bytes[(pos + 4)..<(pos + 8)]))
+        let s: u64 = u64.from_little_endian(bytes[(pos + 8)..<(pos + 16)])
+        if s != next || bytes.len() - pos - HEADER - TRAILER < len {
+            return out
+        }
+        let body_end: usize = pos + HEADER + len
+        let check: u64 = u64.from_little_endian(bytes[body_end..<(body_end + TRAILER)])
+        if check != record_check(bytes[pos..<body_end]) {
+            return out
+        }
+        let rec: ?Rec = Rec.decode(kind, bytes[(pos + HEADER)..<body_end])
+        if rec == null {
+            return out
+        }
+        let start: u64 = at + u64(pos)
+        pos = body_end + TRAILER
+        next += 1
+        out->push(Parsed{ rec: own rec, start: start, end: at + u64(pos) })
+    }
+    return out
+}
+
+struct SectorKey implements std::Equality, std::Hash {
+    file: u64,
+    sector: u64,
+}
+
+// What the journal says about the store directory: where each numbered file is now, how long
+// it is, which sectors have their base recorded. Every disk rebuilds it from the journal
+// (incrementally: the journal only grows until a power loss clears it, with every process dead).
+struct Model {
+    // From the `Begin` record; sector 0 until it is read.
+    dir: String = "",
+    sector: u64 = 0,
+    // Names the journal touched: the file there now, 0 if none.
+    names: Map<String, u64> = Map<String, u64>.new(),
+    // Per name, the offset of the last record that changed which file it names.
+    changed: Map<String, u64> = Map<String, u64>.new(),
+    // A file's name now; a file with none was removed (its copy is in `/plj/dead/<file>`).
+    homes: Map<u64, String> = Map<u64, String>.new(),
+    sizes: Map<u64, u64> = Map<u64, u64>.new(),
+    // Sectors with a `Base` since their file's last `Sync`.
+    based: Set<SectorKey> = Set<SectorKey>.new(),
+    next_file: u64 = 1,
+    // The next record's seq and offset.
+    seq: u64 = 0,
+    end: u64 = 0,
+    // The last good record and its offset: the one change that may not be done yet.
+    last: ?Rec = null,
+    last_start: u64 = 0,
+}
+
+// Applies the record at offset `at`.
+fn (m: mut Model)->apply(r: Rec, at: u64) {
+    match r {
+        Rec.Base => m.based->add(SectorKey{ file: r.file, sector: r.sector })
+        Rec.Write => m->extend(r.file, r.off +% u64(r.bytes.len()))
+        Rec.Grow => m->extend(r.file, r.size)
+        Rec.Sync => {
+            let file: u64 = r.file
+            m.based->keep_where(fn(k: SectorKey) bool {
+                return k.file != file
+            })
+        }
+        Rec.Create => {
+            m->place(r.name, r.file, at)
+            m.sizes->put(r.file, 0)
+        }
+        Rec.Rename => {
+            m.names->put(r.from.clone(), 0)
+            m.changed->put(r.from.clone(), at)
+            if r.replaced != 0 {
+                m.homes->remove(r.replaced)
+            }
+            m->place(r.to, r.file, at)
+        }
+        Rec.Remove => {
+            m.names->put(r.name.clone(), 0)
+            m.changed->put(r.name.clone(), at)
+            m.homes->remove(r.file)
+        }
+        Rec.SyncDir => {}
+        Rec.Bind => {
+            m.names->put(r.name.clone(), r.file)
+            m.homes->put(r.file, r.name.clone())
+            m->numbered(r.file)
+            m.sizes->put(r.file, r.size)
+        }
+        Rec.Begin => {
+            m.dir = r.dir.clone()
+            m.sector = r.sector
+        }
+    }
+}
+
+// `file` comes to `name` by the change at offset `at`.
+fn (m: mut Model)->place(name: String, file: u64, at: u64) {
+    m.names->put(name.clone(), file)
+    m.changed->put(name.clone(), at)
+    m.homes->put(file, name.clone())
+    m->numbered(file)
+}
+
+fn (m: mut Model)->numbered(file: u64) {
+    if file >= m.next_file {
+        m.next_file = file + 1
+    }
+}
+
+fn (m: mut Model)->extend(file: u64, end: u64) {
+    let size: ?mut u64 = mut m.sizes->get(file)
+    if size != null && size < end {
+        size.* = end
+    }
+}
+
+// Where a numbered file is on the simulated disk now.
+fn (m: Model).path(dir: String, file: u64) String {
+    let name: ?String = m.homes.get(file)
+    if name == null {
+        return "${DEAD_DIR}/${file}"
+    }
+    return "${dir}/${name}"
+}
+
+// Applies the good records from the model's end on; returns them for the caller's own use.
+// Panics if the journal belongs to another store directory or sector size.
+fn (m: mut Model)->catch_up(dir: String, sector: u64, io: std::Io) List<Rec>!std::IoError {
+    let st: ?fs::Stat = try fs::stat(JOURNAL_PATH, io)
+    let size: u64
+    if st != null {
+        size = st.size
+    } else {
+        size = 0
+    }
+    if size < m.end {
+        panic("PowerLossDisk: the journal is ${size} bytes, shorter than the ${m.end} already read")
+    }
+    var out = List<Rec>.new()
+    let bytes: List<u8> = try read_from(JOURNAL_PATH, m.end, io)
+    for p in parse_records(bytes, m.end, m.seq) {
+        m->apply(p.rec, p.start)
+        m.seq += 1
+        m.end = p.end
+        m.last_start = p.start
+        out->push(p.rec.clone())
+    }
+    if out.len() > 0 {
+        m.last = out[out.len() - 1].clone()
+    }
+    if m.sector != 0 && (m.sector != sector || m.dir != dir) {
+        panic("PowerLossDisk: the journal is of ${m.dir}, ${m.sector}-byte sectors; not ${dir}, ${sector}")
+    }
+    return out
+}
+
+// The bytes of a file from `off` to its end; none if it is missing or shorter.
+fn read_from(path: String, off: u64, io: std::Io) List<u8>!std::IoError {
+    let st: ?fs::Stat = try fs::stat(path, io)
+    if st == null || st.size <= off {
+        return List<u8>.new()
+    }
+    let f = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    var buf: List<u8> = List<u8>.filled(usize(st.size - off), 0)
+    try f.read_exact_at(off, mut buf, io)
+    return buf
+}
+
+fn exists(path: String, io: std::Io) bool!std::IoError {
+    return try fs::stat(path, io) != null
+}
+
+// Replaces whatever is at `path` with a file holding exactly `bytes`.
+fn write_file(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    if try exists(path, io) {
+        try fs::remove(path, io)
+    }
+    var f = try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+    try f->write_at(0, bytes, io)
+}
+
+// Copies the file at `path`, which a remove or a rename is about to take away, to
+// `/plj/dead/<file>`, where a power loss that drops the change finds it (std has no hard link).
+fn bury(path: String, file: u64, io: std::Io) !std::IoError {
+    try fs::mkdir(DEAD_DIR, io)
+    let bytes: List<u8> = try read_from(path, 0, io)
+    try write_file("${DEAD_DIR}/${file}", bytes, io)
+}
+
+// Does what `r` describes, if it isn't done yet: every change is idempotent, so redoing the last
+// good record makes the disk agree with the journal whatever point a killed holder reached. `m`
+// is the model with `r` applied.
+fn (r: Rec).redo(m: Model, dir: String, io: std::Io) !std::IoError {
+    match r {
+        Rec.Write => {
+            var f = try fs::RandomAccessFile.open(m.path(dir, r.file), fs::IfMissing.Fail, io)
+            try f->write_at(r.off, r.bytes, io)
+        }
+        Rec.Grow => {
+            var f = try fs::RandomAccessFile.open(m.path(dir, r.file), fs::IfMissing.Fail, io)
+            if (try f.stat(io)).size < r.size {
+                try f->set_size(r.size, io)
+            }
+        }
+        Rec.Create => {
+            let path: String = "${dir}/${r.name}"
+            if !(try exists(path, io)) {
+                try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+            }
+        }
+        Rec.Rename => {
+            let from: String = "${dir}/${r.from}"
+            let to: String = "${dir}/${r.to}"
+            if try exists(from, io) {
+                if r.replaced != 0 && try exists(to, io) {
+                    try bury(to, r.replaced, io)
+                }
+                try fs::rename(from, to, io)
+            }
+        }
+        Rec.Remove => {
+            let path: String = "${dir}/${r.name}"
+            if try exists(path, io) {
+                try bury(path, r.file, io)
+                try fs::remove(path, io)
+            }
+        }
+        // Written after the change (syncs) or describing no change.
+        Rec.Sync, Rec.SyncDir, Rec.Base, Rec.Bind, Rec.Begin => {}
+    }
+}
+
+// Redoes the model's last record. A failure leaves the disk out of step with the journal and
+// panics, except `Cancelled` (the process is being killed): the next lock holder redoes it.
+fn (m: Model).redo_last(dir: String, io: std::Io) !std::IoError {
+    let last: ?Rec = m.last
+    if last != null {
+        let r: !std::IoError = last.redo(m, dir, io)
+        if r.error == std::IoError.Cancelled {
+            return std::IoError.Cancelled
+        }
+        if r.error != null {
+            panic("PowerLossDisk: redo failed: ${r.error}")
+        }
+    }
+}
+
+// A disk call, by the `Disk` method's name: what a fault names.
+pub enum Op implements std::Equality, std::Hash {
+    OpenRead,
+    ReadAt,
+    Size,
+    OpenWrite,
+    Create,
+    WriteAt,
+    Grow,
+    Sync,
+    SyncDir,
+    Rename,
+    Remove,
+    List,
+    LockWriter,
+}
+
+pub fn (o: Op).text() String {
+    match o {
+        Op.OpenRead => return "open_read"
+        Op.ReadAt => return "read_at"
+        Op.Size => return "size"
+        Op.OpenWrite => return "open_write"
+        Op.Create => return "create"
+        Op.WriteAt => return "write_at"
+        Op.Grow => return "grow"
+        Op.Sync => return "sync"
+        Op.SyncDir => return "sync_dir"
+        Op.Rename => return "rename"
+        Op.Remove => return "remove"
+        Op.List => return "list"
+        Op.LockWriter => return "lock_writer"
+    }
+}
+
+fn op_of(s: String) ?Op {
+    match s {
+        "open_read" => return Op.OpenRead
+        "read_at" => return Op.ReadAt
+        "size" => return Op.Size
+        "open_write" => return Op.OpenWrite
+        "create" => return Op.Create
+        "write_at" => return Op.WriteAt
+        "grow" => return Op.Grow
+        "sync" => return Op.Sync
+        "sync_dir" => return Op.SyncDir
+        "rename" => return Op.Rename
+        "remove" => return Op.Remove
+        "list" => return Op.List
+        "lock_writer" => return Op.LockWriter
+        _ => return null
+    }
+}
+
+// The `count` calls of `op` from its `nth` (1-based, counted per disk, so per process) fail
+// with `cause` and do nothing.
+pub struct Fault implements std::Equality {
+    pub op: Op,
+    pub nth: u64,
+    pub count: u64 = 1,
+    pub cause: std::IoError,
+}
+
+// Shared by every process through `/plj/config`; each disk reads it when it opens.
+pub struct Config {
+    // Power loss keeps or drops each sector of unsynced data whole: 4096 or 512.
+    pub sector: u64 = 4096,
+    pub faults: List<Fault> = List<Fault>.new(),
+    // The `pause`-th mutation (1-based, per disk; 0: none) sleeps a day before the inner call,
+    // after journaling except for syncs, so the parent can kill the process there.
+    pub pause: u64 = 0,
+}
+
+// A fault's cause: `NoSpace` or `Device` (§16.3).
+fn cause_text(e: std::IoError) String {
+    match e {
+        std::IoError.NoSpace => return "NoSpace"
+        std::IoError.Device => return "Device"
+        _ => panic("PowerLossDisk: a fault can't be ${e}")
+    }
+}
+
+fn cause_of(s: String) ?std::IoError {
+    match s {
+        "NoSpace" => return std::IoError.NoSpace
+        "Device" => return std::IoError.Device
+        _ => return null
+    }
+}
+
+// Lines `sector <bytes>`, `pause <n>`, `fail <op> <nth> <count> <cause>`.
+pub fn (c: Config).save(io: std::Io) !std::IoError {
+    var text = "sector ${c.sector}\npause ${c.pause}\n"
+    for f in c.faults {
+        text->append("fail ${f.op.text()} ${f.nth} ${f.count} ${cause_text(f.cause)}\n")
+    }
+    try fs::mkdir(PLJ_DIR, io)
+    try write_file(CONFIG_PATH, text, io)
+}
+
+// The saved config, or the default if none was saved. Panics on a line it can't read: the file
+// is the test's own.
+pub fn Config.load(io: std::Io) Config!std::IoError {
+    var c = Config{ .. }
+    let bytes: List<u8> = try read_from(CONFIG_PATH, 0, io)
+    let text = String.from(own bytes)
+    for line in text.lines() {
+        var w = List<String>.new()
+        for word in line.words() {
+            w->push(word.clone())
+        }
+        if w.len() == 2 && w[0] == "sector" {
+            let n: ?u64 = u64.parse(w[1])
+            if n == null || (n != 4096 && n != 512) {
+                panic("PowerLossDisk: bad config line: ${line}")
+            }
+            c.sector = n
+        } else if w.len() == 2 && w[0] == "pause" {
+            let n: ?u64 = u64.parse(w[1])
+            if n == null {
+                panic("PowerLossDisk: bad config line: ${line}")
+            }
+            c.pause = n
+        } else if w.len() == 5 && w[0] == "fail" {
+            let op: ?Op = op_of(w[1])
+            let nth: ?u64 = u64.parse(w[2])
+            let count: ?u64 = u64.parse(w[3])
+            let cause: ?std::IoError = cause_of(w[4])
+            if op == null || nth == null || count == null || cause == null {
+                panic("PowerLossDisk: bad config line: ${line}")
+            }
+            c.faults->push(Fault{ op: op, nth: nth, count: count, cause: cause })
+        } else if w.len() != 0 {
+            panic("PowerLossDisk: bad config line: ${line}")
+        }
+    }
+    return c
+}
+
+// An open file: its name when opened, its number (0 until known) and `since`, the offset of the
+// last good journal record when it was opened. A change to the name at `since` or later may come
+// after the open, so the handle's file can't be told from the name any more.
+struct Handle {
+    name: String,
+    file: u64,
+    since: u64,
+}
+
+// Wraps `D`: mutations are journaled before they reach `D` (syncs after success); a file a remove or a rename's
+// replace takes away is first copied to `/plj/dead/`. Mutations need the writer lock (I5): one
+// without it panics. `dir` is the directory `D`'s names live in. Assumes every kstash name in
+// `dir` is a regular file or missing (`file_at` numbers whatever `fs::stat` finds).
+pub struct PowerLossDisk<D: core::Disk> implements core::Disk {
+    inner: D,
+    dir: String,
+    config: Config,
+    model: Model,
+    handles: Map<u32, Handle>,
+    locked: bool,
+    calls: Map<Op, u64>,
+    mutations: u64,
+    // A mutation returned `Cancelled`: the process is being killed (a simulated kill lets it run
+    // on, its calls failing). Every later mutation fails so, as none would reach the disk.
+    dead: bool,
+}
+
+pub fn PowerLossDisk<D>.open(inner: own D, dir: String, io: std::Io) PowerLossDisk<D>!std::IoError {
+    return PowerLossDisk<D>{
+        inner: own inner,
+        dir: dir.clone(),
+        config: try Config.load(io),
+        model: Model{ .. },
+        handles: Map<u32, Handle>.new(),
+        locked: false,
+        calls: Map<Op, u64>.new(),
+        mutations: 0,
+        dead: false,
+    }
+}
+
+// Fails a mutation once the process is being killed.
+fn (d: PowerLossDisk<D>).alive() !std::IoError {
+    if d.dead {
+        return std::IoError.Cancelled
+    }
+}
+
+// A mutation's error, noting a kill.
+fn (d: mut PowerLossDisk<D>)->failed(e: std::IoError) std::IoError {
+    if e == std::IoError.Cancelled {
+        d.dead = true
+    }
+    return e
+}
+
+// The injected error for this call of `op`, if any.
+fn (d: mut PowerLossDisk<D>)->fault(op: Op) ?std::IoError {
+    let n: u64 = (d.calls.get(op) ?? 0) + 1
+    d.calls->put(op, n)
+    for f in d.config.faults {
+        if f.op == op && n >= f.nth && n - f.nth < f.count {
+            return f.cause
+        }
+    }
+    return null
+}
+
+fn (d: PowerLossDisk<D>).require_lock(op: Op) {
+    if !d.locked {
+        panic("PowerLossDisk: ${op.text()} without the writer lock (I5)")
+    }
+}
+
+fn (d: PowerLossDisk<D>).path(name: String) String {
+    return "${d.dir}/${name}"
+}
+
+// Appends `recs` after the last good record (a new journal starts with `Begin`), the last
+// record's check written last (so a kill in between leaves a record that fails its check). Only
+// the last record may describe a change not done yet (the others are `Base`, `Bind` and `Begin`,
+// which change nothing): a change is done before the next record is written, so redoing the last
+// record is all a lock holder needs.
+fn (d: mut PowerLossDisk<D>)->journal(recs: own List<Rec>, io: std::Io) !std::IoError {
+    if d.model.seq == 0 {
+        recs->insert_at(0, Rec.Begin{ dir: d.dir.clone(), sector: d.config.sector })
+    }
+    var bytes = List<u8>.new()
+    var starts = List<u64>.new()
+    for i, r in recs {
+        starts->push(d.model.end + u64(bytes.len()))
+        bytes->append(r.encode(d.model.seq + u64(i)))
+    }
+    try fs::mkdir(PLJ_DIR, io)
+    var f = try fs::RandomAccessFile.open(JOURNAL_PATH, fs::IfMissing.Create, io)
+    // Over a record a killed holder cut short, a shorter append leaves that record's tail after
+    // it. Safe: read as a record, the tail must carry the next seq and its own check.
+    let cut: usize = bytes.len() - TRAILER
+    try f->write_at(d.model.end, bytes[..<cut], io)
+    try f->write_at(d.model.end + u64(cut), bytes[cut..], io)
+    d.model.end += u64(bytes.len())
+    d.model.seq += u64(recs.len())
+    d.model.last_start = starts[starts.len() - 1]
+    for i, r in recs {
+        d.model->apply(r, starts[i])
+        d->number_handles(r)
+    }
+    d.model.last = recs->pop()
+}
+
+fn (d: mut PowerLossDisk<D>)->journal_one(r: own Rec, io: std::Io) !std::IoError {
+    var recs = List<Rec>.new()
+    recs->push(own r)
+    try d->journal(own recs, io)
+}
+
+// Counts a mutation and pauses if asked. After journaling, the caller checks the pause with
+// `must` just like the change itself. Syncs pause before the call and have no record yet.
+fn (d: mut PowerLossDisk<D>)->step(io: std::Io) !std::IoError {
+    d.mutations += 1
+    if d.mutations == d.config.pause {
+        try time::sleep(24h, io)
+    }
+}
+
+// Checks a step of a change whose record is written: a failure would leave the journal out of
+// step with the disk, and panics. Except `Cancelled`, passed up: the process is being killed, and
+// the next lock holder's redo finishes the change, as after any kill.
+fn (op: Op).must(e: ?std::IoError) !std::IoError {
+    if e == std::IoError.Cancelled {
+        return std::IoError.Cancelled
+    }
+    if e != null {
+        panic("PowerLossDisk: ${op.text()} failed after its record: ${e}")
+    }
+}
+
+// A `Bind` numbers the handles opened under its name before the journal named the file.
+fn (d: mut PowerLossDisk<D>)->number_handles(r: Rec) {
+    match r {
+        Rec.Bind => {
+            for h in mut d.handles->values() {
+                if h.file == 0 && h.name == r.name {
+                    h.file = r.file
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Reads the records other processes appended since; the lock holder's model is always current.
+fn (d: mut PowerLossDisk<D>)->catch_up(io: std::Io) !std::IoError {
+    let recs: List<Rec> = try d.model->catch_up(d.dir, d.config.sector, io)
+    for r in recs {
+        d->number_handles(r)
+    }
+}
+
+// The number of the file at `name`, binding it if the journal hasn't named it yet; 0 if none.
+fn (d: mut PowerLossDisk<D>)->file_at(name: String, io: std::Io) u64!std::IoError {
+    let known: ?u64 = d.model.names.get(name)
+    if known != null {
+        return known
+    }
+    let st: ?fs::Stat = try fs::stat(d.path(name), io)
+    if st == null {
+        return 0
+    }
+    let file: u64 = d.model.next_file
+    try d->journal_one(Rec.Bind{ name: name.clone(), file: file, size: st.size }, io)
+    return file
+}
+
+// The number of the file a mutation goes to, numbering the handle by the name it was opened
+// under if need be.
+fn (d: mut PowerLossDisk<D>)->file_of(f: core::File, io: std::Io) u64!std::IoError {
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null {
+        panic("PowerLossDisk: a file this disk didn't open")
+    }
+    var file: u64 = h.file
+    if file == 0 {
+        let name: String = h.name.clone()
+        let changed: ?u64 = d.model.changed.get(name)
+        if changed != null && changed >= h.since {
+            panic("PowerLossDisk: write through a handle whose name was replaced since it was opened")
+        }
+        file = try d->file_at(name, io)
+        if file == 0 {
+            panic("PowerLossDisk: ${name} is gone but still written")
+        }
+        d.handles->at(f.id).file = file
+    }
+    if !d.model.homes.contains(file) {
+        panic("PowerLossDisk: file ${file} is written after its name was removed")
+    }
+    return file
+}
+
+// A handle opened without the lock needs the journal position at open in case its name
+// changes before a `Bind` or its first mutation numbers it.
+fn (d: mut PowerLossDisk<D>)->before_open(io: std::Io) !std::IoError {
+    if !d.locked {
+        try d->catch_up(io)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->opened(f: core::File, name: String, io: std::Io) !std::IoError {
+    let since: u64 = d.model.last_start
+    let file: u64
+    if d.locked {
+        file = d.model.names.get(name) ?? 0
+    } else {
+        file = 0
+        // A writer could Bind, rename and replace the file between before_open and the inner
+        // open. Consume any racing Bind before registering this handle, keeping the earlier
+        // snapshot for file_of's replacement check. A known name can never be bound again.
+        if !d.model.names.contains(name) {
+            let r: !std::IoError = d->catch_up(io)
+            if r.error != null {
+                d.inner->close(f, io)
+                return r.error
+            }
+        }
+    }
+    d.handles->put(f.id, Handle{ name: name.clone(), file: file, since: since })
+}
+
+fn (d: mut PowerLossDisk<D>)->open_read(
+    name: core::Name,
+    limit: u64,
+    io: std::Io,
+) ?core::File!std::IoError {
+    let e: ?std::IoError = d->fault(Op.OpenRead)
+    if e != null {
+        return e
+    }
+    try d->before_open(io)
+    let f: ?core::File = try d.inner->open_read(name, limit, io)
+    if f != null {
+        try d->opened(f, name.text(), io)
+    }
+    return f
+}
+
+fn (d: mut PowerLossDisk<D>)->read_at(
+    f: core::File,
+    off: u64,
+    buf: mut []u8,
+    io: std::Io,
+) bool!std::IoError {
+    let e: ?std::IoError = d->fault(Op.ReadAt)
+    if e != null {
+        return e
+    }
+    return try d.inner->read_at(f, off, mut buf, io)
+}
+
+fn (d: mut PowerLossDisk<D>)->size(f: core::File, io: std::Io) u64!std::IoError {
+    let e: ?std::IoError = d->fault(Op.Size)
+    if e != null {
+        return e
+    }
+    return try d.inner->size(f, io)
+}
+
+fn (d: mut PowerLossDisk<D>)->open_write(name: core::Name, io: std::Io) core::File!std::IoError {
+    let e: ?std::IoError = d->fault(Op.OpenWrite)
+    if e != null {
+        return e
+    }
+    try d->before_open(io)
+    let f: core::File = try d.inner->open_write(name, io)
+    try d->opened(f, name.text(), io)
+    return f
+}
+
+// Each mutation: failed once the process is being killed, and noting a kill it sees.
+fn (d: mut PowerLossDisk<D>)->create(name: core::Name, io: std::Io) core::File!std::IoError {
+    try d.alive()
+    let f: core::File!std::IoError = d->do_create(name, io)
+    if f.error != null {
+        return d->failed(f.error)
+    }
+    return f
+}
+
+fn (d: mut PowerLossDisk<D>)->write_at(
+    f: core::File,
+    off: u64,
+    bytes: []u8,
+    io: std::Io,
+) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_write_at(f, off, bytes, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->grow(f: core::File, n: u64, io: std::Io) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_grow(f, n, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->sync(f: core::File, io: std::Io) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_sync(f, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->sync_dir(io: std::Io) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_sync_dir(io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->rename(from: core::Name, to: core::Name, io: std::Io) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_rename(from, to, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+fn (d: mut PowerLossDisk<D>)->remove(name: core::Name, io: std::Io) !std::IoError {
+    try d.alive()
+    let r: !std::IoError = d->do_remove(name, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+}
+
+// Taking the lock redoes a record: a mutation too.
+fn (d: mut PowerLossDisk<D>)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError {
+    try d.alive()
+    let r: bool!std::IoError = d->do_lock_writer(timeout, io)
+    if r.error != null {
+        return d->failed(r.error)
+    }
+    return r
+}
+
+// A leftover is removed first, as its own change, so each record's change is done before the
+// next record is written.
+fn (d: mut PowerLossDisk<D>)->do_create(name: core::Name, io: std::Io) core::File!std::IoError {
+    let e: ?std::IoError = d->fault(Op.Create)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.Create)
+    let text: String = name.text()
+    let old: u64 = try d->file_at(text, io)
+    if old != 0 {
+        try d->journal_one(Rec.Remove{ name: text.clone(), file: old }, io)
+        try Op.Create.must(d->step(io).error)
+        try Op.Create.must(bury(d.path(text), old, io).error)
+        try Op.Create.must(d.inner->remove(name, io).error)
+    }
+    try d->journal_one(Rec.Create{ name: text.clone(), file: d.model.next_file }, io)
+    try Op.Create.must(d->step(io).error)
+    let f: core::File!std::IoError = d.inner->create(name, io)
+    if f.error != null {
+        try Op.Create.must(f.error)
+        return f.error
+    }
+    try Op.Create.must(d->opened(f, text, io).error)
+    return f
+}
+
+fn (d: mut PowerLossDisk<D>)->do_write_at(
+    f: core::File,
+    off: u64,
+    bytes: []u8,
+    io: std::Io,
+) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.WriteAt)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.WriteAt)
+    if bytes.len() == 0 {
+        return try d.inner->write_at(f, off, bytes, io)
+    }
+    let file: u64 = try d->file_of(f, io)
+    let ss: u64 = d.config.sector
+    let size: u64 = d.model.sizes.get(file) ?? 0
+    var recs = List<Rec>.new()
+    for s in (off / ss)..=((off + u64(bytes.len()) - 1) / ss) {
+        if d.model.based.contains(SectorKey{ file: file, sector: s }) {
+            continue
+        }
+        var base = List<u8>.new()
+        if s * ss < size {
+            base = List<u8>.filled(usize(math::min(ss, size - s * ss)), 0)
+            let r = try fs::RandomAccessFile.open(d.model.path(d.dir, file), fs::IfMissing.Fail, io)
+            try r.read_exact_at(s * ss, mut base, io)
+        }
+        recs->push(Rec.Base{ file: file, sector: s, bytes: own base })
+    }
+    recs->push(Rec.Write{ file: file, off: off, bytes: bytes.clone() })
+    try d->journal(own recs, io)
+    try Op.WriteAt.must(d->step(io).error)
+    try Op.WriteAt.must(d.inner->write_at(f, off, bytes, io).error)
+}
+
+fn (d: mut PowerLossDisk<D>)->do_grow(f: core::File, n: u64, io: std::Io) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.Grow)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.Grow)
+    let file: u64 = try d->file_of(f, io)
+    if n <= (d.model.sizes.get(file) ?? 0) {
+        return try d.inner->grow(f, n, io)
+    }
+    try d->journal_one(Rec.Grow{ file: file, size: n }, io)
+    try Op.Grow.must(d->step(io).error)
+    try Op.Grow.must(d.inner->grow(f, n, io).error)
+}
+
+// Journaled after the call: a sync cut short by a kill makes nothing durable.
+fn (d: mut PowerLossDisk<D>)->do_sync(f: core::File, io: std::Io) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.Sync)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.Sync)
+    let file: u64 = try d->file_of(f, io)
+    try d->step(io)
+    try d.inner->sync(f, io)
+    try d->journal_one(Rec.Sync{ file: file }, io)
+}
+
+fn (d: mut PowerLossDisk<D>)->do_sync_dir(io: std::Io) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.SyncDir)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.SyncDir)
+    try d->step(io)
+    try d.inner->sync_dir(io)
+    try d->journal_one(Rec.SyncDir, io)
+}
+
+fn (d: mut PowerLossDisk<D>)->do_rename(
+    from: core::Name,
+    to: core::Name,
+    io: std::Io,
+) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.Rename)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.Rename)
+    let src: String = from.text()
+    let dst: String = to.text()
+    let file: u64 = try d->file_at(src, io)
+    if file == 0 {
+        return std::IoError.NotFound
+    }
+    let replaced: u64 = try d->file_at(dst, io)
+    let r = Rec.Rename{ from: src.clone(), to: dst.clone(), file: file, replaced: replaced }
+    try d->journal_one(own r, io)
+    try Op.Rename.must(d->step(io).error)
+    if replaced != 0 {
+        try Op.Rename.must(bury(d.path(dst), replaced, io).error)
+    }
+    try Op.Rename.must(d.inner->rename(from, to, io).error)
+}
+
+fn (d: mut PowerLossDisk<D>)->do_remove(name: core::Name, io: std::Io) !std::IoError {
+    let e: ?std::IoError = d->fault(Op.Remove)
+    if e != null {
+        return e
+    }
+    d.require_lock(Op.Remove)
+    let text: String = name.text()
+    let file: u64 = try d->file_at(text, io)
+    if file == 0 {
+        return
+    }
+    try d->journal_one(Rec.Remove{ name: text.clone(), file: file }, io)
+    try Op.Remove.must(d->step(io).error)
+    try Op.Remove.must(bury(d.path(text), file, io).error)
+    try Op.Remove.must(d.inner->remove(name, io).error)
+}
+
+fn (d: mut PowerLossDisk<D>)->list(io: std::Io) List<core::Name>!std::IoError {
+    let e: ?std::IoError = d->fault(Op.List)
+    if e != null {
+        return e
+    }
+    return try d.inner->list(io)
+}
+
+// Takes the lock, then catches up with the journal and redoes its last good record, which a
+// killed holder may have written without doing.
+fn (d: mut PowerLossDisk<D>)->do_lock_writer(
+    timeout: std::Duration,
+    io: std::Io,
+) bool!std::IoError {
+    let e: ?std::IoError = d->fault(Op.LockWriter)
+    if e != null {
+        return e
+    }
+    // Already current. A failed catch-up here would release a lock we still claim to hold.
+    if d.locked {
+        return true
+    }
+    if !(try d.inner->lock_writer(timeout, io)) {
+        return false
+    }
+    let r: !std::IoError = d->catch_up(io)
+    if r.error != null {
+        d.inner->unlock_writer(io)
+        return r.error
+    }
+    let redo: !std::IoError = d.model.redo_last(d.dir, io)
+    if redo.error != null {
+        d.inner->unlock_writer(io)
+        return redo.error
+    }
+    d.locked = true
+    return true
+}
+
+fn (d: mut PowerLossDisk<D>)->unlock_writer(io: std::Io) {
+    d.locked = false
+    d.inner->unlock_writer(io)
+}
+
+fn (d: mut PowerLossDisk<D>)->close(f: core::File, io: std::Io) {
+    d.handles->remove(f.id)
+    d.inner->close(f, io)
+}
+
+// A sector's unsynced history: its base and the indices of the writes that touched it.
+struct SectorHist {
+    base: List<u8>,
+    writes: List<usize>,
+}
+
+// A file's history since its last sync.
+struct FileHist {
+    size: u64,
+    sizes: List<u64>,
+    sectors: Map<u64, SectorHist>,
+}
+
+fn FileHist.new(size: u64) FileHist {
+    return FileHist{
+        size: size,
+        sizes: List<u64>.from([size]),
+        sectors: Map<u64, SectorHist>.new(),
+    }
+}
+
+fn (h: mut FileHist)->extend(end: u64) {
+    if end > h.size {
+        h.size = end
+        h.sizes->push(end)
+    }
+}
+
+// Cuts the power of a world whose processes are all dead: each unsynced change to the files of
+// `dir` the journal recorded is kept, dropped or torn by `seed`, the result written over the
+// simulated files, and the journal cleared.
+// - Data: each sector with unsynced writes takes one of its versions (its base, or after any
+//   prefix of its writes), chosen independently; each file one of its sizes since its last sync
+//   (each size a write or grow set, or a sector boundary inside an extending write).
+// - Directory: of the creates, renames and removes since the last `sync_dir`, a prefix is kept.
+pub fn power_loss(dir: String, seed: u64, io: std::Io) !std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open("${dir}/write.lock", io.within(0s))
+    if held.error == std::IoError.TimedOut {
+        panic("PowerLossDisk: power_loss while a process holds the writer lock")
+    }
+    if held.error != null {
+        return held.error
+    }
+    hold own held {
+        try cut_power(dir, seed, io)
+    }
+}
+
+fn cut_power(dir: String, seed: u64, io: std::Io) !std::IoError {
+    let config: Config = try Config.load(io)
+    let ss: u64 = config.sector
+    var m = Model{ .. }
+    let recs: List<Rec> = try m->catch_up(dir, ss, io)
+    try m.redo_last(dir, io)
+    var rng = random::PredictableGenerator.new(seed)
+    var names = Map<String, u64>.new()
+    var ops = List<usize>.new()
+    var synced_ops: usize = 0
+    var hist = Map<u64, FileHist>.new()
+    for i, r in recs {
+        match r {
+            Rec.Bind => {
+                names->put(r.name.clone(), r.file)
+                hist->put(r.file, FileHist.new(r.size))
+            }
+            Rec.Create => {
+                ops->push(i)
+                hist->put(r.file, FileHist.new(0))
+            }
+            Rec.Rename, Rec.Remove => ops->push(i)
+            Rec.SyncDir => synced_ops = ops.len()
+            Rec.Base => {
+                let h: ?mut FileHist = mut hist->get(r.file)
+                if h != null && !h.sectors.contains(r.sector) {
+                    h.sectors->put(
+                        r.sector,
+                        SectorHist{ base: r.bytes.clone(), writes: List<usize>.new() },
+                    )
+                }
+            }
+            Rec.Write => {
+                let h: ?mut FileHist = mut hist->get(r.file)
+                if h == null {
+                    panic("PowerLossDisk: journal writes file ${r.file} before naming it")
+                }
+                let end: u64 = r.off + u64(r.bytes.len())
+                for s in (r.off / ss)..=((end - 1) / ss) {
+                    let sh: ?mut SectorHist = mut h.sectors->get(s)
+                    if sh == null {
+                        panic("PowerLossDisk: journal writes sector ${s} of file ${r.file} with no base")
+                    }
+                    sh.writes->push(i)
+                    // Writeback moves EOF a sector at a time: an extending write may be cut at
+                    // any boundary inside it.
+                    if s * ss > r.off {
+                        h->extend(s * ss)
+                    }
+                }
+                h->extend(end)
+            }
+            Rec.Grow => {
+                let h: ?mut FileHist = mut hist->get(r.file)
+                if h != null {
+                    h->extend(r.size)
+                }
+            }
+            Rec.Sync => {
+                let h: ?mut FileHist = mut hist->get(r.file)
+                if h != null {
+                    h.sizes = List<u64>.from([h.size])
+                    h.sectors->clear()
+                }
+            }
+            Rec.Begin => {}
+        }
+    }
+    let keep: usize = synced_ops + rng->below(ops.len() - synced_ops + 1)
+    for j in 0..<keep {
+        let r: Rec = recs[ops[j]]
+        match r {
+            Rec.Create => names->put(r.name.clone(), r.file)
+            Rec.Rename => {
+                names->put(r.from.clone(), 0)
+                names->put(r.to.clone(), r.file)
+            }
+            Rec.Remove => names->put(r.name.clone(), 0)
+            _ => {}
+        }
+    }
+    try fs::mkdir(DEAD_DIR, io)
+    for e in m.names.entries() {
+        if e.value != 0 {
+            try fs::rename("${dir}/${e.key}", "${DEAD_DIR}/${e.value}", io)
+        }
+    }
+    for e in names.entries() {
+        if e.value != 0 {
+            var bytes: List<u8> = try read_from("${DEAD_DIR}/${e.value}", 0, io)
+            let h: ?FileHist = hist.get(e.value)
+            if h != null {
+                lose(mut bytes, h, recs, ss, mut rng)
+            }
+            try write_file("${dir}/${e.key}", bytes, io)
+        }
+    }
+    try fs::remove_tree(DEAD_DIR, io)
+    if try exists(JOURNAL_PATH, io) {
+        try fs::remove(JOURNAL_PATH, io)
+    }
+}
+
+// Turns a file's current bytes into what a power loss leaves: one of its sizes, and per sector
+// with unsynced writes one of its versions.
+fn lose(
+    bytes: mut List<u8>,
+    h: FileHist,
+    recs: []Rec,
+    ss: u64,
+    rng: mut random::PredictableGenerator,
+) {
+    let size: u64 = h.sizes[rng->below(h.sizes.len())]
+    resize(mut bytes, usize(size))
+    for e in h.sectors.entries() {
+        let start: u64 = e.key * ss
+        if start >= size {
+            continue
+        }
+        var sector: List<u8> = List<u8>.filled(usize(ss), 0)
+        sector[..<e.value.base.len()] = e.value.base
+        let n: usize = rng->below(e.value.writes.len() + 1)
+        for k in 0..<n {
+            let w: Rec = recs[e.value.writes[k]]
+            match w {
+                Rec.Write => {
+                    let lo: u64 = math::max(w.off, start)
+                    let hi: u64 = math::min(w.off + u64(w.bytes.len()), start + ss)
+                    sector[usize(lo - start)..<usize(hi - start)] = (
+                        w.bytes[usize(lo - w.off)..<usize(hi - w.off)]
+                    )
+                }
+                _ => {}
+            }
+        }
+        let end: u64 = math::min(start + ss, size)
+        bytes[usize(start)..<usize(end)] = sector[..<usize(end - start)]
+    }
+}
+
+fn resize(bytes: mut List<u8>, n: usize) {
+    if bytes.len() > n {
+        bytes->keep_first(n)
+    }
+    for bytes.len() < n {
+        bytes->push(0)
+    }
+}
