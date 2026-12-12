@@ -644,12 +644,21 @@ fn Kv(comptime A: type) type {
         }
 
         fn open(o: Opts, a: std.mem.Allocator) *Self {
-            var env: ?*anyopaque = null;
-            if (A.env_create(&env) != 0) fatal("{s} env_create", .{A.name});
-            const flags = A.configure(env.?, o);
             const path = std.fmt.allocPrintSentinel(a, "{s}", .{o.dir}, 0) catch unreachable;
-            const rc = A.env_open(env.?, path, flags, 0o644);
-            if (rc != 0) fatal("{s} open: {s}", .{ A.name, A.strerror(rc) });
+            const start = if (A == MdbxApi) nowNs() else 0;
+            var env: ?*anyopaque = null;
+            while (true) {
+                if (A.env_create(&env) != 0) fatal("{s} env_create", .{A.name});
+                const flags = A.configure(env.?, o);
+                const rc = A.env_open(env.?, path, flags, 0o644);
+                if (rc == 0) break;
+                // libmdbx's lck_seize can exhaust its nonblocking data-file lock attempts during
+                // concurrent opens/closes. Discard the failed handle; charge all retries to open.
+                if (A != MdbxApi or rc != @backingInt(linux.E.AGAIN) or nowNs() - start >= std.time.ns_per_s)
+                    fatal("{s} open: {s}", .{ A.name, A.strerror(rc) });
+                A.close(env.?);
+                _ = usleep(1000);
+            }
             var dead: c_int = 0;
             _ = A.reader_check(env.?, &dead); // clears reader slots of dead processes, as a real user must
             const s = a.create(Self) catch unreachable;

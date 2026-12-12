@@ -27,7 +27,8 @@ build or fill process that fails or crashes is reported with its exit status or 
 "crashed or failed processes" row, and makes `gate.py` exit non-zero. A failed verdict also exits non-zero.
 
 `bench/build/bench build|fill key=value…` runs one process by hand; the keys are `Opts` in `bench.zig`.
-`python3 bench/test_gate.py` tests the comparisons without running the benchmark.
+`python3 bench/test_gate.py` tests the comparisons without running the gate. With `build/bench` present it
+also forces transient and persistent libmdbx open conflicts on a temporary store.
 
 ## Workload
 
@@ -73,6 +74,16 @@ This is a threshold, not a hard bound. The process doing the work pays the time 
 even for pages from earlier builds. Edit build, store total, K = 1: 7.5 → 4.5 ms; K = 12 unchanged. The counter
 row is created once, not inserted (ignored) at every open, which took the writer lock (open p95 at K = 12:
 3.0 → 0.4 ms).
+
+libmdbx opens: `lck_seize` can acquire a shared lock on the lock file but exhaust its three nonblocking
+attempts to lock the process's byte in the data file. This can happen even on an existing store. Reproduced
+by holding a shared lock on byte 0 of `mdbx.lck` and an exclusive lock on `mdbx.dat`: a 50 ms hold gave
+`lock-against-without-lck`, `EAGAIN`, exit 2. On **only** `EAGAIN` from `mdbx_env_open`, the bench now
+discards the failed environment, sleeps 1 ms and starts over. An `EAGAIN` after one second fails the
+process; this bounds retries, not time inside a library call. No pre-open or process restart. For builds,
+all attempts and sleeps count toward open, not lookup; `wchar` includes even libmdbx's stderr writes.
+Fill times only batches, not open, for every backend. The same test took 56 ms to open with 5,000 correct
+hits; a 1.2 s hold still failed.
 
 Durability after power loss or OS crash:
 
@@ -156,64 +167,65 @@ This is a copy of the Kova build-cache workload's harness, cut down to the store
 
 ## Results
 
-2026-12-13 01:03, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2,
+2026-12-13 02:15, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2,
 Kova e3cc604db (`--release`). `nice -n 10 bench/gate.py kstash sqlite sqlite16k lmdb mdbx`, defaults, 256 MiB,
-519 s. `uptime` before: 5.40 / 3.92 / 2.53, just after a separate race suite finished. One-minute load after
-backends: 3.6–4.9. A RAID check ran on separate disks; 5 s CPU samples found no other heavy user process.
-Cells: run 1 · run 2 (reverse backend order).
+533 s. `uptime` before: 2.02 / 3.39 / 4.41. No concurrent soak, tests or compiler builds detected at start.
+A RAID check ran on separate disks. One-minute load after backends: 2.0–5.4. Cells: run 1 · run 2 (reverse
+backend order).
 
-**Strict gate: fail.** The harness reports three failures, all in run 2:
+**Strict gate: pass.** No failing cells in either run. No adjustment for compiler overhead.
 
-- **SQLite: pass.** kstash beat both page sizes on every judged row in both runs: lookups, open, cold publish,
-  edit lookups, publish and total, bytes written, syscalls, disk, fill throughput and longest batch.
-- **LMDB: pass on all three all-hit rows and K = 12 edits; fail on K = 1 and 4 edits.** In run 1 kstash won
-  every lookup row. In run 2 the two losing medians were 1,963 vs 1,962.5 µs and 1,607 vs 1,573 µs respectively.
-  Both gaps (≤ 2.2%) are consistent with the mapped-read costs below, but the profile does not establish
-  that compiler overhead alone explains either difference.
-- **Space and writes: pass.** Apparent and allocated disk 246 MiB, below the 281.6 MiB limit. Mean bytes written
-  per edit 1,794 / 2,361 / 2,432 at K = 1 / 4 / 12 in each run, below 4,096 B. Max 14.7 KiB.
-- **Correctness and process exits:** zero wrong reads, all-hit misses or reported operation errors across the
-  matrix. No kstash process failed. Two libmdbx edit processes exited 2 on open (`lck_seize`, error 11,
-  `Resource temporarily unavailable`); their samples are absent. This fails the all-backend process check.
+- **SQLite: pass.** kstash beat both page sizes on every judged row: lookups, open, cold publish, edit
+  lookups, publish and total, bytes written, syscalls, disk, fill throughput and longest batch.
+- **LMDB: pass.** Faster on small, scattered and together lookups and at every edit concurrency. The
+  narrowest lead was 138 µs (run 2, K = 1: 1,921.5 vs 2,059.5 µs).
+- **Space and writes: pass.** Apparent and allocated disk 246 MiB, below the 281.6 MiB limit. Mean bytes
+  written per edit 1,794 / 2,361 / 2,432 at K = 1 / 4 / 12 in each run, below 4,096 B. Max 14.7 KiB.
+- **Correctness and process exits: pass.** No all-hit misses, wrong reads, errors or failed processes on
+  any backend, including libmdbx. No libmdbx lock error appeared in build logs (successful fillers'
+  stderr isn't logged); the forced conflict test above exercised the retry.
 
 | | kstash | sqlite | sqlite16k | lmdb | mdbx |
 |---|---|---|---|---|---|
-| lookups, 5k-entry store (ms, fresh process, median (min)) | 1.97 (1.72) · 1.66 (1.43) | 4.07 (3.80) · 4.11 (3.74) | 3.45 (3.19) · 3.60 (3.19) | 2.34 (1.95) · 2.17 (1.88) | 1.62 (1.42) · 2.10 (1.22) |
-| lookups, full store, scattered | 5.74 (5.59) · 6.12 (5.26) | 17.1 (16.7) · 17.3 (16.7) | 15.9 (14.9) · 14.1 (13.6) | 8.33 (7.94) · 8.35 (8.01) | 7.40 (6.75) · 6.69 (6.28) |
-| lookups, full store, published together | 2.56 (2.10) · 2.51 (2.34) | 12.8 (11.5) · 11.3 (10.5) | 8.27 (6.82) · 7.50 (6.69) | 8.38 (7.98) · 8.40 (7.88) | 7.62 (6.92) · 7.64 (6.75) |
-| open, 5k-entry store (ms, median (min)) | 0.12 (0.10) · 0.10 (0.09) | 0.41 (0.35) · 0.43 (0.37) | 0.35 (0.33) · 0.38 (0.33) | 0.07 (0.06) · 0.07 (0.06) | 5.92 (5.37) · 1.91 (1.35) |
-| open, full store, scattered | 0.11 (0.10) · 0.11 (0.10) | 0.40 (0.39) · 0.40 (0.39) | 0.43 (0.41) · 0.40 (0.36) | 0.06 (0.06) · 0.06 (0.05) | 1.40 (1.33) · 1.62 (1.49) |
-| open, full store, published together | 0.10 (0.10) · 0.11 (0.09) | 0.43 (0.38) · 0.39 (0.35) | 0.41 (0.34) · 0.38 (0.34) | 0.07 (0.06) · 0.07 (0.06) | 1.86 (1.22) · 8.62 (5.50) |
+| lookups, 5k-entry store (ms, fresh process, median (min)) | 1.65 (1.46) · 2.03 (1.97) | 4.19 (3.96) · 3.95 (3.80) | 3.25 (3.02) · 3.58 (3.32) | 2.09 (1.80) · 2.60 (2.22) | 2.15 (1.95) · 2.63 (2.27) |
+| lookups, full store, scattered | 5.35 (5.11) · 5.84 (5.57) | 18.5 (17.1) · 19.7 (18.0) | 18.7 (18.0) · 15.5 (14.8) | 10.8 (9.86) · 9.33 (8.87) | 9.18 (7.81) · 8.74 (7.40) |
+| lookups, full store, published together | 2.23 (2.06) · 2.77 (2.58) | 14.7 (14.3) · 12.6 (12.1) | 9.56 (8.40) · 9.13 (7.98) | 8.31 (8.07) · 7.69 (7.34) | 8.40 (7.24) · 8.36 (7.29) |
+| open, 5k-entry store (ms, median (min)) | 0.10 (0.09) · 0.13 (0.10) | 0.43 (0.38) · 0.41 (0.36) | 0.34 (0.31) · 0.39 (0.35) | 0.07 (0.06) · 0.08 (0.06) | 5.30 (5.18) · 2.19 (1.35) |
+| open, full store, scattered | 0.10 (0.10) · 0.11 (0.10) | 0.39 (0.38) · 0.43 (0.41) | 0.50 (0.47) · 0.43 (0.41) | 0.07 (0.06) · 0.06 (0.06) | 1.55 (1.47) · 5.54 (5.17) |
+| open, full store, published together | 0.10 (0.09) · 0.11 (0.10) | 0.45 (0.42) · 0.42 (0.39) | 0.47 (0.40) · 0.44 (0.40) | 0.07 (0.06) · 0.07 (0.06) | 1.77 (1.31) · 1.58 (1.34) |
 | misses in all-hit builds (small / scattered / together) | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 |
-| cold publish K = 1 (ms, median / p95) | 5.65 / 5.83 · 5.84 / 9.07 | 33.4 / 36.6 · 34.5 / 40.8 | 21.5 / 22.3 · 20.7 / 21.7 | 8.51 / 8.90 · 8.82 / 9.80 | 9.03 / 9.34 · 9.41 / 10.6 |
-| cold publish K = 4 | 10.8 / 13.8 · 11.0 / 13.9 | 31.2 / 35.3 · 34.3 / 37.2 | 29.6 / 37.1 · 28.3 / 33.5 | 14.3 / 20.2 · 16.1 / 22.5 | 15.1 / 25.6 · 16.3 / 26.5 |
-| cold publish K = 12 | 18.3 / 37.5 · 21.0 / 79.5 | 51.7 / 76.8 · 51.5 / 83.4 | 51.7 / 82.7 · 41.3 / 71.8 | 31.8 / 57.2 · 31.5 / 54.9 | 54.0 / 107.0 · 57.1 / 113.0 |
-| edit lookups K = 1 | 1.80 / 2.12 · 1.96 / 2.17 | 4.21 / 5.03 · 3.96 / 4.64 | 3.98 / 4.36 · 3.60 / 4.24 | 1.88 / 2.42 · 1.96 / 2.31 | 1.98 / 2.49 · 1.71 / 2.57 |
-| edit lookups K = 4 | 1.49 / 1.81 · 1.61 / 2.06 | 4.09 / 5.30 · 4.11 / 5.29 | 3.87 / 4.44 · 4.01 / 4.58 | 1.98 / 2.39 · 1.57 / 1.99 | 1.74 / 1.96 · 1.94 / 2.45 |
-| edit lookups K = 12 | 2.36 / 2.90 · 2.22 / 2.78 | 6.56 / 7.39 · 6.28 / 7.78 | 6.09 / 7.15 · 6.27 / 6.93 | 2.71 / 3.67 · 2.68 / 3.68 | 2.65 / 4.05 · 2.73 / 3.96 |
-| edit publish K = 1 | 0.07 / 0.10 · 0.09 / 0.12 | 0.12 / 0.20 · 0.11 / 0.32 | 0.19 / 1.11 · 0.15 / 1.59 | 0.09 / 0.13 · 0.09 / 0.13 | 0.07 / 0.10 · 0.07 / 0.10 |
-| edit publish K = 4 | 0.07 / 1.16 · 0.07 / 1.14 | 1.40 / 1.89 · 1.47 / 4.70 | 1.56 / 2.15 · 1.59 / 3.41 | 0.14 / 0.44 · 0.12 / 0.27 | 0.14 / 1.10 · 0.13 / 0.99 |
-| edit publish K = 12 | 0.10 / 1.20 · 0.11 / 2.25 | 0.80 / 5.18 · 0.93 / 6.17 | 1.04 / 7.65 · 0.57 / 6.66 | 0.14 / 0.43 · 0.15 / 0.66 | 0.13 / 20.1 · 0.12 / 17.8 |
-| edit build, store total K = 1 (open+lookups+publish+close) | 2.03 / 2.40 · 2.21 / 2.46 | 5.10 / 6.06 · 4.75 / 5.79 | 4.93 / 5.89 · 4.46 / 6.01 | 2.13 / 2.68 · 2.20 / 2.56 | 3.72 / 8.36 · 3.81 / 4.80 |
-| edit build, store total K = 4 | 1.73 / 3.11 · 1.90 / 2.87 | 5.65 / 7.16 · 5.77 / 9.77 | 5.74 / 6.86 · 5.87 / 7.73 | 2.35 / 2.82 · 1.87 / 2.33 | 3.31 / 4.01 · 3.40 / 4.56 |
-| edit build, store total K = 12 | 2.70 / 4.34 · 2.57 / 4.45 | 8.00 / 11.9 · 7.88 / 13.0 | 7.77 / 14.1 · 7.37 / 13.3 | 3.14 / 5.18 · 3.14 / 5.79 | 3.49 / 24.0 · 3.48 / 25.3 |
-| written per edit build K = 1 (KiB, median / mean / max) | 1.0 / 1.8 / 8.7 · 1.0 / 1.8 / 8.7 | 24.1 / 24.6 / 36.2 · 24.1 / 24.6 / 36.2 | 80.1 / 100.7 / 384.1 · 80.1 / 100.7 / 384.1 | 52.1 / 51.2 / 72.1 · 52.1 / 50.7 / 72.1 | 48.2 / 52.2 / 76.2 · 48.2 / 51.4 / 76.2 |
-| written per edit build K = 4 | 1.2 / 2.3 / 14.7 · 1.2 / 2.3 / 14.7 | 36.2 / 56.5 / 768.3 · 40.2 / 57.8 / 756.1 | 112.1 / 141.5 / 1312.1 · 112.1 / 141.1 / 1056.1 | 60.1 / 58.7 / 84.1 · 58.1 / 58.3 / 88.1 | 60.2 / 62.6 / 92.2 · 64.2 / 63.3 / 88.2 |
-| written per edit build K = 12 | 1.4 / 2.4 / 14.7 · 1.4 / 2.4 / 14.7 | 32.2 / 45.6 / 904.2 · 32.2 / 43.3 / 956.2 | 96.1 / 115.7 / 896.1 · 96.1 / 116.3 / 832.1 | 64.1 / 62.4 / 96.1 · 64.1 / 62.9 / 92.1 | 56.2 / 57.7 / 84.2 · 60.2 / 61.4 / 100.2 |
-| lock waits K = 12 (count / ms, all builds) | 39 / 277 · 51 / 699 | 3012 / 770 · 3077 / 782 | 3158 / 811 · 2707 / 689 | 55 / 576 · 85 / 550 | 78 / 1310 · 56 / 1375 |
-| syscalls per edit build (whole process) | 170 · 170 | 384 · 384 | 268 · 268 | 152 · 152 | 238 · 238 |
-| disk after the fill (MiB, apparent) | 246 · 246 | 319 · 317 | 310 · 312 | 549 · 549 | 544 · 544 |
-| disk after the fill (MiB, allocated) | 246 · 246 | 319 · 317 | 310 · 312 | 549 · 549 | 544 · 544 |
-| publish per entry, first budget of the fill (µs) | 19.5 · 36.0 | 108.4 · 97.8 | 126.8 · 127.3 | 32.6 · 32.5 | 199.8 · 208.3 |
-| publish per entry, last budget of the fill (µs) | 20.4 · 31.6 | 145.3 · 148.2 | 175.3 · 168.5 | 55.5 · 53.3 | 373.4 · 361.0 |
-| longest fill batch (ms) | 112.2 · 182.4 | 1184.2 · 945.2 | 997.0 · 1772.9 | 110.9 · 114.1 | 819.7 · 896.2 |
+| cold publish K = 1 (ms, median / p95) | 5.84 / 5.99 · 5.62 / 6.06 | 33.0 / 34.6 · 35.2 / 35.5 | 22.4 / 23.3 · 22.7 / 23.7 | 8.27 / 9.72 · 8.60 / 9.30 | 8.55 / 9.95 · 9.78 / 9.95 |
+| cold publish K = 4 | 9.30 / 13.3 · 10.2 / 13.0 | 31.3 / 35.0 · 30.8 / 34.8 | 29.1 / 38.7 · 30.2 / 36.2 | 14.8 / 20.7 · 14.4 / 20.2 | 15.7 / 43.6 · 17.3 / 28.3 |
+| cold publish K = 12 | 20.4 / 34.2 · 18.9 / 664.0 | 53.3 / 79.8 · 52.9 / 85.1 | 51.4 / 76.5 · 40.0 / 70.2 | 32.4 / 56.9 · 35.3 / 60.9 | 82.4 / 151.7 · 59.0 / 110.9 |
+| edit lookups K = 1 | 1.82 / 2.09 · 1.92 / 2.25 | 4.09 / 4.76 · 4.21 / 4.75 | 4.06 / 4.92 · 4.11 / 4.50 | 2.01 / 2.90 · 2.06 / 2.72 | 2.18 / 2.79 · 2.57 / 2.88 |
+| edit lookups K = 4 | 1.54 / 2.00 · 1.68 / 1.99 | 4.30 / 5.25 · 4.19 / 4.73 | 3.67 / 4.09 · 4.23 / 4.83 | 2.01 / 2.30 · 2.14 / 2.70 | 2.03 / 2.37 · 1.96 / 2.38 |
+| edit lookups K = 12 | 2.38 / 2.96 · 2.41 / 2.82 | 6.84 / 8.31 · 7.00 / 10.3 | 12.0 / 26.0 · 6.58 / 8.38 | 2.90 / 5.74 · 2.83 / 5.46 | 2.68 / 4.72 · 2.71 / 4.25 |
+| edit publish K = 1 | 0.07 / 0.11 · 0.08 / 0.10 | 0.12 / 0.18 · 0.12 / 0.22 | 0.18 / 3.79 · 0.19 / 1.64 | 0.10 / 0.14 · 0.10 / 0.13 | 0.08 / 0.11 · 0.08 / 0.12 |
+| edit publish K = 4 | 0.07 / 1.19 · 0.07 / 1.15 | 0.89 / 2.73 · 1.55 / 2.23 | 1.71 / 2.23 · 1.86 / 2.39 | 0.15 / 0.45 · 0.14 / 0.39 | 0.19 / 9.41 · 0.12 / 0.96 |
+| edit publish K = 12 | 0.11 / 1.18 · 0.11 / 1.62 | 0.75 / 5.73 · 0.66 / 8.11 | 0.86 / 10.1 · 0.65 / 6.36 | 0.13 / 1.19 · 0.14 / 0.32 | 0.12 / 26.2 · 0.12 / 27.4 |
+| edit build, store total K = 1 (open+lookups+publish+close) | 2.02 / 2.37 · 2.17 / 2.48 | 4.98 / 5.75 · 5.09 / 5.80 | 4.99 / 8.60 · 5.06 / 7.08 | 2.27 / 3.17 · 2.31 / 3.00 | 7.94 / 13.1 · 4.96 / 5.56 |
+| edit build, store total K = 4 | 1.77 / 3.63 · 1.91 / 2.81 | 5.61 / 8.42 · 5.70 / 7.18 | 5.68 / 6.99 · 6.44 / 7.28 | 2.37 / 2.77 · 2.44 / 3.07 | 7.88 / 12.8 · 2.75 / 5.42 |
+| edit build, store total K = 12 | 2.70 / 4.13 · 2.76 / 5.54 | 8.31 / 13.6 · 8.26 / 16.3 | 14.6 / 31.6 · 8.22 / 15.5 | 3.34 / 7.05 · 3.25 / 7.55 | 3.48 / 30.4 · 3.50 / 31.1 |
+| written per edit build K = 1 (KiB, median / mean / max) | 1.0 / 1.8 / 8.7 · 1.0 / 1.8 / 8.7 | 24.1 / 24.6 / 36.2 · 24.1 / 24.6 / 36.2 | 80.1 / 100.7 / 384.1 · 80.1 / 100.7 / 384.1 | 52.1 / 51.6 / 72.1 · 52.1 / 50.8 / 72.1 | 48.2 / 51.8 / 76.2 · 48.2 / 52.7 / 76.2 |
+| written per edit build K = 4 | 1.2 / 2.3 / 14.7 · 1.2 / 2.3 / 14.7 | 36.2 / 56.5 / 1260.1 · 38.2 / 57.6 / 776.1 | 120.1 / 139.5 / 896.1 · 112.1 / 140.5 / 1040.1 | 58.1 / 58.7 / 88.1 · 60.1 / 58.6 / 84.1 | 56.2 / 60.0 / 88.2 · 62.2 / 62.2 / 92.2 |
+| written per edit build K = 12 | 1.4 / 2.4 / 14.7 · 1.4 / 2.4 / 14.7 | 32.2 / 42.0 / 948.2 · 28.2 / 44.1 / 1368.1 | 96.1 / 120.4 / 784.1 · 96.1 / 115.8 / 896.1 | 60.1 / 59.7 / 88.1 · 64.1 / 63.7 / 96.1 | 64.2 / 62.3 / 96.2 · 60.2 / 59.6 / 88.2 |
+| lock waits K = 12 (count / ms, all builds) | 36 / 209 · 48 / 7168 | 2952 / 754 · 3101 / 800 | 3021 / 826 · 2554 / 658 | 47 / 574 · 42 / 621 | 58 / 1891 · 67 / 1449 |
+| syscalls per edit build (whole process) | 170 · 170 | 384 · 384 | 268 · 268 | 152 · 152 | 239 · 239 |
+| disk after the fill (MiB, apparent) | 246 · 246 | 318 · 317 | 312 · 311 | 550 · 550 | 544 · 544 |
+| disk after the fill (MiB, allocated) | 246 · 246 | 318 · 317 | 312 · 311 | 550 · 550 | 544 · 544 |
+| publish per entry, first budget of the fill (µs) | 20.8 · 28.3 | 100.2 · 95.5 | 123.2 · 117.0 | 34.8 · 35.8 | 214.0 · 246.9 |
+| publish per entry, last budget of the fill (µs) | 19.6 · 24.1 | 146.3 · 147.0 | 178.7 · 179.0 | 56.8 · 53.5 | 342.2 · 347.3 |
+| longest fill batch (ms) | 116.8 · 119.9 | 1139.5 · 1087.5 | 3552.4 · 2210.0 | 152.4 · 183.5 | 730.0 · 1901.6 |
 | wrong reads | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
 | errors | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
-| crashed or failed processes | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 2 |
+| crashed or failed processes | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
 
 All kstash cold builds missed all 5,000 keys. Median time awaiting the lock, including rechecks, was
-4.33 · 4.27 ms at K = 4 and 10.57 · 11.63 ms at K = 12. In run 2 the slowest K = 12 cold publish spent
-72.89 of its 82.31 ms awaiting the lock. The gate does not time individual syncs.
+3.12 · 3.64 ms at K = 4 and 12.01 · 11.64 ms at K = 12. **The slowest K = 12 cold publish spent 658 of
+666 ms waiting** (run 2; in the earlier session, 73 of 82 ms). Four cold builds and seven first edits
+waited over 600 ms each. A different cold publish took 659 ms with only 16 ms waiting, consistent with
+one slow writer holding up the others. The gate doesn't time individual syncs. Waits and p95 are
+diagnostics, not part of the median bar.
 
 ### Where the time went
 
@@ -259,24 +271,80 @@ the last pairs both endpoints directly. Compare within rows: in particular, sync
   would allocate for duplicates and rejected values. Reserve metadata instead. The gate binary has no added
   instrumentation.
 
-**Lookups.** The smaller index also reduces the working set. The direct endpoint pairs took 2.38 → 1.89 ms
-for small-store hits and 2.27 → 1.84 ms for a first edit at K = 1. For context, profiles of the same read path
-on the **8 MiB** index follow. `getrusage` and monotonic timestamps bracketed each lookup window. Only
-`perf record -k mono -e cycles:u -c 61007` samples in those windows count, excluding workload generation and
-caller verification. Percentages are approximate shares of user cycles, not wall time.
+**Lookups.** Open is timed separately. It includes mapping the index (LMDB: data file); kstash
+maps the first segment on demand during lookup. The following measurements are separate from the gate.
+Fresh release processes, 1 MiB of slots, default builds. For each backend, 200 small all-hit builds and
+200 / 400 / 720 edit builds at K = 1 / 4 / 12. At K ≤ 4 the processes shared a set of K CPUs; at 12 all
+hardware threads were available. Timed as in the gate, with `getrusage` around each window. Only samples
+from `perf record -k mono -e cycles:u -c 61007` inside the lookup timestamps count, not key generation,
+caller verification or publishing. Times and minor faults are process medians; percentages are approximate
+shares of sampled user cycles, **not** additive wall times. System time includes fault handling.
 
-| workload | ms | copy | mix32 | CRC32C | minor faults | system ms |
-|---|---:|---:|---:|---:|---:|---:|
-| kstash small | 1.93 | 19% | 22% | 16% | 154 | 0.19 |
-| LMDB small | 1.53 | 22% | — | — | 87 | 0.17 |
-| kstash edit K = 1 | 1.97 | 18% | 22% | 16% | 154 | 0.19 |
-| LMDB edit K = 1 | 1.54 | 22% | — | — | 89 | 0.16 |
-| kstash edit K = 12 | 2.81 | 19% | 20% | 15% | 164 | 0.19 |
-| LMDB edit K = 12 | 2.48 | 17% | — | — | 247 | 0.19 |
+| workload | open µs | lookup µs | copy | mix32 | CRC32C | minor faults | system µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kstash small | 118 | 2,120 | 20% | 19% | 14% | 33 | 145 |
+| LMDB small | 75 | 2,528 | 24% | — | — | 87 | 131 |
+| kstash edit K = 1 | 112 | 1,830 | 19% | 21% | 16% | 34 | 115 |
+| LMDB edit K = 1 | 74 | 2,628 | 23% | — | — | 89 | 89 |
+| kstash edit K = 4 | 129 | 2,454 | 21% | 19% | 16% | 40 | 135 |
+| LMDB edit K = 4 | 79 | 2,615 | 21% | — | — | 167 | 153 |
+| kstash edit K = 12 | 144 | 3,183 | 22% | 18% | 19% | 46 | 98 |
+| LMDB edit K = 12 | 94 | 3,423 | 19% | — | — | 240 | 169 |
 
-Medians over 120 fresh processes per row (240 at K = 12); percentages of user cycles as above. The system
-column includes fault handling, not just explicit calls. `strace` inside the K = 1 lookup windows found only
-one `openat`, `fstat` and `mmap` of a segment for kstash and no store syscalls for LMDB. The index and LMDB's
-data file were mapped at open. No per-key syscalls. LMDB spent 35% in node search alone. kstash spent 13%
-in the mapped read path outside the copy at K = 1; even on success the generated code stores and reloads the
-I/O result through the stack. The two checksums together cost about 38% of user cycles, more than the gap.
+At K = 1 the rest of kstash's edit path was mapped reads outside the copy (23%), segment lookup (11%),
+fingerprinting and probing (5%) and other work (5%). LMDB spent 39% in node search alone. The two checks
+are work LMDB doesn't do, but not all the cycles in those functions are inherent in verification. Likewise,
+the mapped-read percentage includes generated code for propagating success through a fallible interface.
+
+**How much is code generation?** A sample at an instruction following a load can include stalls earlier
+in the pipeline. Rather than assigning all those cycles to the compiler, we measured three successive
+changes to x86-64 machine code in disposable copies of the release executable. No relinking or moving
+other code; same format, I/O, verification and caller's check. None of these changes is in the gate binary.
+
+1. **Mapped results.** At the slot read and the shared header/value read site, `Mapping.read_at` returns
+   a bool in `al`. Even though this arm cannot produce an I/O error, `bool!IoError` materialization stores
+   the bool, padding and tag with widths 1, 1, 2, 1. For example, `mov ecx,[rbp-0x30]` spans three stores;
+   then `movzx rax,byte [rbp-0x2c]; test rax,rax` tests the error tag, followed by another spill and reload.
+   Jump straight from `movzx rax,al` to the existing bool test or epilogue. False is still false.
+2. **Cached segment.** Same pattern for `?File!IoError` on a segment-cache hit. Forward the cached file ID
+   and presence byte (`eax`, `cl`) directly to the output stores, not through the padded stack result.
+   Leave uncached opens and errors alone.
+3. **`mix32` loop.** `mov r8,[...]; xor lane,r8; movabs r8,0x9e3779b97f4a7c15; imul lane,r8; rol lane,31`
+   four times per block → load the multiplier once before the loop, `xor lane,[...]; imul lane,r8;
+   rol lane,31`. The loop test already checks carry on `i + 32` and compares it with `rest.len()`;
+   don't repeat `i ≤ i + 32 ≤ rest.len()` inside. Same four lanes, number of rounds, tail and finalizer.
+
+**Paired savings, µs per 5,000 lookups.** Compare each variant **against stock**, not against the previous
+column. Matching stores, fresh processes; shuffle the four executables for each build number. Launch K
+worktrees together, finish the wave before the next variant (unlike the gate's independent edit loops).
+Take the median within each wave, then the median of paired differences. Brackets: central 95% of 5,000
+bootstrap resamples of whole 20-build store sequences. As with the profiles, CPU affinity limited runs to
+one CPU for small and K = 1, four for K = 4. Background load varied; one-minute load 3.0–5.7 at step ends.
+
+| workload | paired waves | stock µs | mapped only | both result paths | both + loop |
+|---|---:|---:|---:|---:|---:|
+| small | 600 | 2,011 | 11.5 [8, 18] | 10 | 88 [84, 93] |
+| edit K = 1 | 600 | 1,945 | 10.5 [5, 17] | 8 | 87.5 [84, 93] |
+| edit K = 4 | 320 | 1,802 | 12.5 [−11, 36] | −12.8 | 67.3 [39, 109] |
+| edit K = 12 | 240 | 2,060 | 44.5 [40, 50] | 55 | 156.3 [149, 162] |
+
+The mapped-result effect is small at K = 1 and unresolved at K = 4. The segment change isn't a consistent
+win. Most of the combined saving came from the loop: pairing the last two variants directly gave 79.5 µs
+on small and 79.5 / 89.8 / 95.8 µs on edits. As a cross-check, `perf stat` over whole fresh K = 1 edit
+processes (80 per executable) gave median user instruction counts of 86.33M → 86.04M → 85.93M → 83.67M;
+LMDB 76.30M. Those counts include the harness, not just the timed windows.
+
+**Previous losses.** In the earlier session the two losing edit medians trailed LMDB by 0.5 µs at K = 1
+and 34 µs at K = 4. The measured codegen savings together exceed both gaps, even with both checks on every
+hit. The mapped spill alone is large enough for the former but doesn't establish the latter. These are
+counterfactuals on this host, not proof of the cause of a particular earlier timing difference. The library
+hasn't changed on Linux; the swing to a strict win illustrates session variation.
+
+The C boundary is per window, not per key. A C loop on an open handle (11 × 1M empty `kstash_get_many`
+calls) took a median 34.6 ns/call **including** argument checks and the refresh clock. Even charging the
+whole cost as export overhead gives ~0.2 µs for six windows, not tens of µs.
+
+**Source changes not adopted.** With other tests running, we randomized executable order for each K = 1
+edit on matching stores. Reading the fixed key words directly and shifting the final partial word out of
+a full load made no clear difference (1 µs slower, 640 pairs). Iterating `mix32` in `chunks(32)` cost
+124 µs (480 pairs). Neither justified changing the library.
