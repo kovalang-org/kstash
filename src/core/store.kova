@@ -939,6 +939,10 @@ fn (s: mut Store<D>)->append(buf: mut List<u8>, recs: mut List<Rec>, io: std::Io
             bytes += recs[j].size
             j += 1
         }
+        if j == i {
+            // Even after a roll (which can wipe and re-read the size), no record fits.
+            return std::IoError.Other
+        }
         let base: usize = recs[i].at
         for k in i..<j {
             let at: usize = recs[k].at
@@ -1446,8 +1450,9 @@ fn (s: mut Store<D>)->wipe(entries: u64, io: std::Io) !std::IoError {
     }
     // Never epoch 0 (no store's) nor the last one seen: a handle's caches must not carry over (I14).
     var epoch: u64 = random::seed(io)
-    for epoch == 0 || epoch == old_epoch {
-        epoch = random::seed(io)
+    if epoch == 0 || epoch == old_epoch {
+        // Skip both forbidden values without retrying against a value from disk.
+        epoch = math::max(old_epoch +% 1, u64(1))
     }
     let m = Manifest{
         log2_slots: log2,

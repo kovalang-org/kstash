@@ -358,8 +358,9 @@ Under the lock:
    rechecked); drop those present; compact the buffer in place. With at least one key per 128 slots, first read
    the home slots in reads of up to 64 KiB through step 3's `open_write` handle (I15), saving a `pread` per key:
    only each probe's first slot comes from them; the probe bound and verification are unchanged.
-5. Append in chunks: if `end ≥ S`, roll (10.4); a chunk is the records that start below `S`; stamp `gen`; one write
-   per chunk at `end`.
+5. Append in chunks: if `end ≥ S`, roll once (10.4). If no record can start below `S` even then, fail the put
+   (`KSTASH_ERR_IO`) rather than retry an empty chunk. Stamp `gen` on the records starting below `S` and write
+   that chunk at `end`.
 6. Append promotions (§6) and reserve their slots before choosing slots for new records (§5): a roll during the
    append can make a promoted slot look dead.
 7. Write slots sorted by position; slots ≤ 4 KiB apart merge into one write of the current index bytes with the new
@@ -404,8 +405,9 @@ bytes or unverifiable slots (misses).
 Under the writer lock, if the manifest is missing or invalid (garbage, another format version inside `v1/`),
 not a regular file, or has no valid successor (§10.4–10.5): remove `manifest` explicitly, then all kstash files
 returned by `list` (§15; never `write.lock`). Create `index.1`, grow it to size, write the first manifest
-(10.7) with a fresh `epoch` (random from `io`: seeded in simulation), `oldest = active = 1`. No syncs: there is
-no earlier work in this epoch to protect and starting empty is always correct.
+(10.7) with a fresh `epoch`, `oldest = active = 1`. Draw `epoch` once from `io` (seeded in simulation); if zero
+or the last epoch seen by the handle, use the last epoch's successor, wrapping to 1. No syncs: there is no
+earlier work in this epoch to protect and starting empty is always correct.
 
 Why remove `manifest` by name: `list` skips non-regular files and a rename cannot replace a directory. For an
 index, segment or `manifest.tmp`, `create` already removes any leftover at the name it needs. These removals
@@ -631,8 +633,11 @@ hit with no shared state: right bytes or a miss.
    sizing and caps; window resolution across wraparound; name parsing (overflow, leading zeros).
 2. **Fuzz** (I2, I3, I13): seeded garbage and mutations of manifests, slots, record headers, whole index files,
    segments and directory names (random, zeroed pages, `0xff` pages, real fingerprints with bogus locations,
-   stale copies): no panic, ≤ 128 slot reads per probe, misses only, and new puts hit afterwards (old entries may
-   stay lost). Thousands of cases per run.
+   stale copies, `len` at its limits and at EOF). No panic, ≤ 128 slot reads per probe, exact bytes or a miss;
+   new puts hit afterwards. In the eight-record test, damaging one record or its slot must spare the other seven
+   both before and after a scan. Boundary cases cover records at and past the reservation, reported file sizes
+   up to 2⁶⁴ − 1 and a roll that leaves no room to append. Thousands of cases per run in both builds (release
+   keeps runtime checks).
 3. **Simulation** (`src/sim`, `testing::World`): the core called directly over `FsDisk` wrapped by
    `PowerLossDisk`. K simulated processes (`sim.set_program` + `process::Child`) run seeded scripts of
    `get_many`/`put_many` over shared and private key sets, plus reader actors that never reopen (stale views); small

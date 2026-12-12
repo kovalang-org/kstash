@@ -81,6 +81,8 @@ struct MemDisk implements Disk {
     // Mutating calls so far; once `kill_at` of them happened, every later one fails: a writer killed there.
     mutations: u64,
     kill_at: u64,
+    // Sizes `size` reports instead of the real ones, by name: a file as large as a lying or huge disk says.
+    sizes: Map<String, u64>,
 }
 
 fn MemDisk.new() MemDisk {
@@ -97,6 +99,7 @@ fn MemDisk.new() MemDisk {
         index_read: 0,
         mutations: 0,
         kill_at: u64.MAX,
+        sizes: Map<String, u64>.new(),
     }
 }
 
@@ -141,6 +144,11 @@ fn (d: mut MemDisk)->put_raw(name: String, bytes: []u8) {
     d.files->push(bytes.clone())
     d.names->put(name.clone(), d.files.len() - 1)
     d.log->push(Op{ call: Call.Outside, node: d.files.len() - 1, name: name.clone(), .. })
+}
+
+// From now on `size` reports `n` for handles on `name`, whatever the file holds.
+fn (d: mut MemDisk)->fake_size(name: Name, n: u64) {
+    d.sizes->put(name.text(), n)
 }
 
 // Overwrites part of the file a name holds, in place.
@@ -287,6 +295,10 @@ fn (d: mut MemDisk)->size(f: File, _: std::Io) u64!std::IoError {
     let h: ?Handle = d.handles.get(f.id)
     if h == null {
         return std::IoError.NotOpen
+    }
+    let fake: ?u64 = d.sizes.get(h.name)
+    if fake != null {
+        return fake
     }
     return u64(d.files[h.node].len())
 }

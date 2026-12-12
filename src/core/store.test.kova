@@ -5,6 +5,7 @@
 import std
 import std::math
 import std::mem
+import std::random
 import std::testing
 import std::time
 
@@ -985,6 +986,255 @@ test "a segment scan resyncs past garbage and skips torn records" (sim: testing:
     testing::expect(!hit(mut s, 5, 10, io))
     testing::expect(hit(mut s, 6, 10, io))
     testing::expect(hit(mut s, 50, 10, io))
+}
+
+// ---- I2: untrusted record headers, slots and sizes ----
+
+const FUZZ_KEYS: u64 = 8
+
+// Value lengths around a word, a 32-byte block, the padding and a page.
+fn fuzz_len(i: u64) u32 {
+    let lens: [8]u32 = [0, 1, 7, 8, 33, 300, 4000, 1000]
+    return lens[usize(i % 8)]
+}
+
+// Gets key `i` alone, with room for any value. Oracle: a hit is exactly `test_value(key, len)`.
+fn fuzz_hit(s: mut Store<MemDisk>, i: u64, out: mut []u8, io: std::Io) bool {
+    let k: [32]u8 = test_key(i)
+    let len: u32 = fuzz_len(i)
+    var lens: [1]u32 = [0]
+    let answered: usize!ArgumentError = s->get_many(k, mut out, mut lens, io)
+    if answered.error != null {
+        panic("get_many refused its arguments")
+    }
+    testing::expect(answered == 1)
+    if lens[0] == MISS {
+        return false
+    }
+    testing::expect(lens[0] == len)
+    testing::expect(out[..<usize(len)] == test_value(k, len))
+    return true
+}
+
+fn fuzz_hits(s: mut Store<MemDisk>, io: std::Io) [8]bool {
+    var out: List<u8> = List<u8>.filled(usize(MAX_VALUE), 0)
+    var found: [8]bool = [8]bool.filled(false)
+    for i in 0..<FUZZ_KEYS {
+        found[usize(i)] = fuzz_hit(mut s, i, mut out, io)
+    }
+    return found
+}
+
+// Damages the record at `at` in `seg`, or the segment around it, by `kind` (0–9).
+fn damage_record(seg: mut List<u8>, at: usize, len: u32, kind: u64, io: std::Io) {
+    match kind {
+        0 => seg[at..<(at + 4)] = u32.to_little_endian(u32.wrap(random::seed(io)))
+        1 => {
+            // `len` at an edge: the limit, past it, all ones, one off, to the EOF and one past it.
+            let to_eof: u32 = u32.wrap(u64(seg.len() - at - HEADER_LEN))
+            let edges: [7]u32 = [
+                MAX_VALUE,
+                MAX_VALUE + 1,
+                u32.MAX,
+                len +% 1,
+                len -% 1,
+                to_eof,
+                to_eof +% 1,
+            ]
+            seg[at..<(at + 4)] = u32.to_little_endian(edges[random::below(usize(7), io)])
+        }
+        2 => seg[at + 4 + random::below(usize(4), io)] ^= u8(1) << random::below(u8(8), io)
+        3 => seg[at + 8 + random::below(usize(8), io)] ^= u8(1) << random::below(u8(8), io)
+        4 => seg[at + 16 + random::below(usize(32), io)] ^= u8(1) << random::below(u8(8), io)
+        5 => {
+            // An empty value ends at the next header. Flip a key byte instead.
+            if len == 0 {
+                seg[at + HEADER_LEN - 1] ^= 1
+            } else {
+                seg[at + HEADER_LEN + random::below(usize(len), io)] ^= (
+                    u8(1) << random::below(u8(8), io)
+                )
+            }
+        }
+        6 => seg[random::below(seg.len(), io)] ^= u8(1) << random::below(u8(8), io)
+        7 => {
+            let from: usize = random::below(seg.len(), io)
+            random::fill(mut seg[from..<(from + 1 + random::below(seg.len() - from, io))], io)
+        }
+        8 => seg->keep_first(random::below(seg.len() + 1, io))
+        _ => {
+            var tail: List<u8> = List<u8>.filled(1 + random::below(usize(5000), io), 0)
+            random::fill(mut tail, io)
+            seg->append(own tail)
+        }
+    }
+}
+
+test "fuzz: damaged record headers and slots read as misses; a segment scan indexes only whole records (I1, I2)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for _ in 0..<u64(1000) {
+        var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+        var keys = List<u8>.new()
+        var values = List<u8>.new()
+        var lens = List<u32>.new()
+        var offs = List<usize>.new()
+        var end: u64 = 0
+        for i in 0..<FUZZ_KEYS {
+            let k: [32]u8 = test_key(i)
+            keys->append(k)
+            values->append(test_value(k, fuzz_len(i)))
+            lens->push(fuzz_len(i))
+            offs->push(usize(end))
+            end += record_size(fuzz_len(i))
+        }
+        try s->put_many(keys, values, lens, io)
+        testing::expect(fuzz_hits(mut s, io) == [8]bool.filled(true))
+        let r: u64 = random::below(FUZZ_KEYS, io)
+        let kind: u64 = random::below(u64(12), io)
+        if kind < 10 {
+            let seg: ?List<u8> = s.disk.bytes(Name.Segment{ gen: 1 })
+            if seg == null {
+                panic("no segment")
+            }
+            var bytes: List<u8> = own seg
+            damage_record(mut bytes, offs[usize(r)], fuzz_len(r), kind, io)
+            s.disk->put_file(Name.Segment{ gen: 1 }, bytes)
+        } else {
+            // Keep the fingerprint and live gen. Try the whole location range, or point
+            // at a real record with a random length so the verifier sees its header.
+            let pos: ?u64 = slot_of(s, fp_of(r))
+            if pos == null {
+                panic("no slot")
+            }
+            var loc: u64 = (random::seed(io) & 0xffffffffffff) | (u64(1) << 48)
+            if kind == 11 {
+                let off: usize = offs[random::below(offs.len(), io)]
+                loc = pack_loc(1, u64(off), u32.wrap(random::seed(io)) & MAX_VALUE)
+            }
+            write_slot(mut s, pos, fp_of(r), loc)
+        }
+        // A fresh handle, so no cached file hides the damage.
+        let disk: MemDisk = mem::replace(mut s.disk, MemDisk.new())
+        var t: Store<MemDisk> = (own disk).open_small(io)
+        let before: [8]bool = fuzz_hits(mut t, io)
+        // Without an index, the next put scans the damaged segment.
+        t.disk->drop_file(Name.Index{ id: manifest_of(t).index_id })
+        later(io)
+        try put_one(mut t, 100, 50, io)
+        testing::expect(t.stats().rebuilds == 1)
+        testing::expect(hit(mut t, 100, 50, io))
+        let after: [8]bool = fuzz_hits(mut t, io)
+        // Damage confined to record r or its slot must spare every other key.
+        for i in 0..<FUZZ_KEYS {
+            if (kind <= 5 || kind >= 10) && i != r {
+                testing::expect(before[usize(i)] && after[usize(i)])
+            }
+        }
+        if kind >= 10 {
+            testing::expect(after[usize(r)])
+        }
+    }
+}
+
+test "a segment scan stops at the reservation: a record ending there is kept, one past it is not (I2, I13)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    // 8 MiB: the scanned segment, larger than its reservation, is not evicted by the roll it causes.
+    let budget: u64 = 8388608
+    let reserve: u64 = segment_reservation(segment_size(budget))
+    for straddle in [_]u64([0, 8]) {
+        var s: Store<MemDisk> = open_store(budget, io)
+        try put_one(mut s, 0, 100, io)
+        // Right after key 0: a record whose check verifies but whose `len` is past the limit is no record (a slot
+        // can't hold that length).
+        s.disk->poke(Name.Segment{ gen: 1 }, record_size(100), record(4, MAX_VALUE + 1, 1))
+        // Key 1 ends at the reservation (or 8 past it); key 2 lies wholly past it.
+        let at: u64 = reserve - record_size(200) + straddle
+        s.disk->poke(Name.Segment{ gen: 1 }, at, record(1, 200, 1))
+        s.disk->poke(Name.Segment{ gen: 1 }, at + record_size(200), record(2, 200, 1))
+        s.disk->drop_file(Name.Index{ id: manifest_of(s).index_id })
+        later(io)
+        try put_one(mut s, 3, 100, io)
+        testing::expect(s.stats().rebuilds == 1 && s.stats().rolls == 1)
+        testing::expect(hit(mut s, 0, 100, io))
+        testing::expect(hit(mut s, 1, 200, io) == (straddle == 0))
+        testing::expect(!hit(mut s, 2, 200, io))
+        testing::expect(hit(mut s, 3, 100, io))
+        testing::expect(s.stats().dropped == 0)
+    }
+}
+
+// `pack_loc` panics on an offset of 2 GiB or more; `append` must roll before an active segment's size gets there.
+test "an active segment of any reported size rolls before the next append" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seg: u64 = segment_size(SMALL_BUDGET)
+    for n in [_]u64([seg + 5, 0x7ffffff9, 0x80000001, u64.MAX - 3, u64.MAX]) {
+        var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+        try put_one(mut s, 0, 10, io)
+        s.disk->fake_size(Name.Segment{ gen: 1 }, n)
+        later(io)
+        try put_one(mut s, 1, 10, io)
+        testing::expect(s.stats().rolls == 1)
+        testing::expect(manifest_of(s).active == 2)
+        testing::expect(hit(mut s, 1, 10, io))
+        // Gen 1, if still live, keeps reporting `n`: a scan of it stays within the reservation.
+        hit(mut s, 0, 10, io)
+        s.disk->drop_file(Name.Index{ id: manifest_of(s).index_id })
+        later(io)
+        try put_one(mut s, 2, 10, io)
+        testing::expect(s.stats().rebuilds == 1)
+        testing::expect(hit(mut s, 1, 10, io) && hit(mut s, 2, 10, io))
+        hit(mut s, 0, 10, io)
+        // Another huge size in the window: the sealed sum saturates and eviction empties the window.
+        s.disk->fake_size(Name.Segment{ gen: 2 }, u64.MAX)
+        later(io)
+        try put_one(mut s, 5, 10, io)
+        testing::expect(s.stats().rolls == 2 && manifest_of(s).oldest == 3)
+        testing::expect(hit(mut s, 5, 10, io))
+    }
+}
+
+test "append fails instead of writing an empty chunk when a roll leaves no room (I2)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    // At the last gen, roll wipes and reopens seg.1. Even the freshly created file reports full.
+    var m: Manifest = manifest_of(s)
+    m.oldest = ID_LIMIT - 1
+    m.active = m.oldest
+    s.disk->put_file(Name.Manifest, m.encode())
+    let full: u64 = segment_size(m.budget)
+    s.disk->fake_size(Name.Segment{ gen: m.active }, full)
+    s.disk->fake_size(Name.Segment{ gen: 1 }, full)
+    let writes: u64 = s.disk.count_ops(Call.WriteAt, "seg.")
+    testing::expect(put_one(mut s, 1, 10, io).error == PutError.Io{ cause: std::IoError.Other })
+    testing::expect(s.stats().wipes == 2 && s.stats().rolls == 0)
+    testing::expect(s.disk.count_ops(Call.WriteAt, "seg.") == writes)
+    testing::expect(!s.disk.locked && !hit(mut s, 1, 10, io))
+    s.disk->fake_size(Name.Segment{ gen: 1 }, 0)
+    try put_one(mut s, 1, 10, io)
+    testing::expect(hit(mut s, 1, 10, io))
+}
+
+test "a wipe takes one random draw even when the previous epoch matches it (I2, I14)" {
+    // Replay the same random stream on a store whose last manifest the handle has already read.
+    let first = testing::World.new(42)
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, first.io())
+    try put_one(mut s, 0, 10, first.io())
+    let old: u64 = manifest_of(s).epoch
+    let next: u64 = random::seed(first.io())
+    s.disk->drop_file(Name.Manifest)
+    let replay = testing::World.new(42)
+    try put_one(mut s, 1, 10, replay.io())
+    let fresh: u64 = manifest_of(s).epoch
+    testing::expect(fresh != 0 && fresh != old)
+    testing::expect(random::seed(replay.io()) == next)
+    testing::expect(hit(mut s, 1, 10, replay.io()))
 }
 
 test "a missing or invalid manifest wipes the store; other names stay" (sim: testing::World) {
