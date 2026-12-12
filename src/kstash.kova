@@ -6,6 +6,7 @@ import kstash::osdisk
 
 // The on-disk format version this library reads and writes (`DESIGN.md` §3).
 pub const FORMAT_VERSION: u32 = core::VERSION
+export const KSTASH_FORMAT_VERSION: u32 = FORMAT_VERSION
 
 export const KSTASH_OK: i32 = 0
 export const KSTASH_ERR_ARG: i32 = -1

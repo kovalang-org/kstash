@@ -26,7 +26,7 @@ enum Open {
 
 // Opens the store at `<path>`, creating `<path>/v1/` and any missing directory above it.
 pub fn FsDisk.open(path: String, io: std::Io) FsDisk!std::IoError {
-    let dir: String = "${path}/v1"
+    let dir: String = "${path}/v${core::VERSION}"
     try fs::mkdir(dir, io)
     return FsDisk{ dir: own dir, files: Map<u32, Open>.new(), next_id: 0, writer_lock: null }
 }

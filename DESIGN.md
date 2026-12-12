@@ -29,8 +29,17 @@ update of a value; hash keys → no key comparison beyond equality).
 The caller names a directory `<path>`; format v1 lives in `<path>/v1/`, created at open with any missing parents
 (callers pass paths like `$XDG_CACHE_HOME/<tool>/…` that often don't exist yet). A later format uses `v2/` beside
 it: two library versions sharing `<path>` (an old and a new compiler) each keep their own store and budget instead
-of wiping each other's. Removing an unused version's directory is the user's (or the
-`kstash` tool's) call. kstash only ever creates, renames or removes these names inside `v1/`:
+of wiping each other's. Version names are `v` followed by a decimal u32 without leading zeros. The disk and the
+C header (`KSTASH_FORMAT_VERSION`) take the version from the manifest codec's constant.
+
+`kstash list PATH` scans version directories without opening a store. `kstash remove PATH VERSION` is for an
+explicitly retired version, never this build's current one. Use a trusted root with stable directory names.
+The tool doesn't follow symlinks, even in `PATH`. Removal refuses a symlink at the current directory or its
+lock, and foreign entries in the target (including hard links and a nonempty lock). It takes the target's
+exclusive `write.lock` without waiting, checks the entries again, unlinks data files, then removes the lock
+name and directory before closing the lock. Stop users of the retired version first: the lock excludes an
+active writer, not readers, queued writers or future opens. The tool never needs to decode a different format.
+The library only ever creates, renames or removes these names inside `v1/`:
 
 | name | what | written | lifetime |
 |---|---|---|---|
@@ -483,6 +492,7 @@ prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<st
 `io` in Kova; the header has no `io` parameter: C's call gets the real one.
 
 ```c
+#define KSTASH_FORMAT_VERSION UINT32_C(1)
 #define KSTASH_OK            INT32_C(0)
 #define KSTASH_ERR_ARG       (-INT32_C(1))   /* bad path, lengths or options */
 #define KSTASH_ERR_IO        (-INT32_C(2))
@@ -544,7 +554,8 @@ src/core/             Disk interface, formats + checksum, index, Store<D: Disk>:
 src/fsdisk/           FsDisk: Disk over std::fs (tests in testing::World; any platform)
 src/osdisk/           OsDisk: FsDisk for writes, directory, lock and sync; mmap reads through c.h
 src/sim/              test files only: PowerLossDisk, actor programs, the model-based simulation (§16)
-cmd/kstash/           tool: stat, verify, rebuild, fill
+cmd/kstash.c          C tool: list version directories and their sizes, remove a retired version
+examples/             C example and Zig binding over kstash.h; test.sh checks both
 tests/                real-OS suites (§16.5): `real_os.py` runs them; `driver.c`, one store process over the C API
 bench/                build-cache benchmark harness with a kstash backend
 ```
