@@ -217,7 +217,7 @@ fn root(io: std::Io) ?core::Manifest!std::IoError {
 }
 
 // At quiescence every slot (including a dead one, even after sector loss) must still
-// be within its probe. The index can't lose its size. Only demand a clean directory
+// be within its probe. Called for intact index sizes only. Only demand a clean directory
 // after a completed roll: kills and power cuts may leave or resurrect orphans.
 fn inspect(m: core::Manifest, swept: bool, io: std::Io) !std::IoError {
     let bytes: List<u8> = try read_from("${DIR}/index.${m.index_id}", 0, io)
@@ -262,6 +262,8 @@ fn inspect(m: core::Manifest, swept: bool, io: std::Io) !std::IoError {
 struct Roots {
     durable: ?core::Manifest,
     latest: ?core::Manifest,
+    // The first rename's bytes can vanish even after a directory sync fixes its name.
+    unsynced: ?core::Manifest = null,
 }
 
 // Crash-free file ordering is stronger than the post-power-loss oracle: every
@@ -325,7 +327,7 @@ fn check_unlink(m: ?core::Manifest, name: String) {
 }
 
 fn switches(initial: ?core::Manifest, io: std::Io) Roots!std::IoError {
-    var roots = Roots{ durable: initial, latest: initial }
+    var roots = Roots{ durable: initial, latest: initial, .. }
     var model = Model{ .. }
     var synced = Set<u64>.new()
     // Records appended in this run, by slot location, with the fingerprint a slot
@@ -358,21 +360,30 @@ fn switches(initial: ?core::Manifest, io: std::Io) Roots!std::IoError {
             Rec.Sync => synced->add(r.file)
             Rec.SyncDir => {
                 roots.durable = roots.latest
+                if roots.durable != roots.unsynced {
+                    roots.unsynced = null
+                }
                 ready = true
             }
             Rec.Rename => {
-                testing::expect(ready && synced.contains(r.file))
                 if next == null {
                     panic("switch without a manifest")
                 }
+                let created: bool = roots.latest == null || roots.latest.epoch != next.epoch
+                if created {
+                    testing::expect(next.active == 1 && next.index_id == 1)
+                    roots.unsynced = next
+                } else {
+                    testing::expect(ready && synced.contains(r.file))
+                }
                 let index: ?u64 = model.names.get("index.${next.index_id}")
                 if index != null {
-                    testing::expect(synced.contains(index))
+                    testing::expect(created || synced.contains(index))
                     testing::expect(model.sizes.at(index) == core::index_bytes(next.log2_slots))
                 } else {
                     testing::expect(initial != null && initial.index_id == next.index_id)
                 }
-                if roots.latest == null || roots.latest.epoch != next.epoch {
+                if created {
                     // A wipe: gens start again at 1 and nothing old is live.
                     appended->clear()
                     first = 1
@@ -473,11 +484,25 @@ fn cut_and_check(initial: ?core::Manifest, seed: u64, io: std::Io) !std::IoError
         try inspect(before, false, io)
     }
     try power_loss(DIR, seed, io)
-    let m: ?core::Manifest = try root(io)
-    testing::expect(m == roots.durable || m == roots.latest)
-    if m != null {
-        try inspect(m, false, io)
+    let bytes: ?List<u8> = try contents(DIR, core::Name.Manifest, io)
+    if bytes == null {
+        testing::expect(roots.durable == null)
+        return
     }
+    let m: ?core::Manifest = core::Manifest.decode(bytes)
+    if m == null {
+        testing::expect(roots.unsynced != null)
+        return
+    }
+    testing::expect(m == roots.durable || m == roots.latest)
+    if m == roots.unsynced {
+        // Directory prefixes keep the create, but the grow can be lost (I10).
+        let index: List<u8> = try read_from("${DIR}/index.1", 0, io)
+        if u64(index.len()) < core::index_bytes(m.log2_slots) {
+            return
+        }
+    }
+    try inspect(m, false, io)
 }
 
 // KSTASH_SIM_SEEDS=10000 nice -n 10 tools/kova test --release src/sim --name='writers, stale reader, kill and power loss'
@@ -492,10 +517,107 @@ test "writers, stale reader, kill and power loss" (io: std::Io) {
     }
 }
 
+// Replay every mutation prefix, including *after* a successful sync (the kill hook
+// pauses before it). A new handle does the first roll, with no in-memory creation state.
+test "power loss at every prefix from creation through the first roll" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var small = Batch{ .. }
+    small->add(0, 97)
+    var big = Batch{ .. }
+    big->add(1, ROLL)
+    var creator: Cache = try cache(false, io)
+    try small.put(mut creator, io)
+    testing::expect(creator.stats().rolls == 0)
+    (own creator).close(io)
+    var writer: Cache = try cache(false, io)
+    try big.put(mut writer, io)
+    testing::expect(writer.stats().rolls == 1)
+    (own writer).close(io)
+
+    let log: List<u8> = try read_from(JOURNAL_PATH, 0, io)
+    let records: List<Parsed> = try journal_records(io)
+    var repairs: u64 = 0
+    for i, p in records {
+        match p.rec {
+            Rec.Begin, Rec.Base => continue
+            _ => {}
+        }
+        for seed in 0..<u64(16) {
+            let world = testing::World.new(seed)
+            let io_cut: std::Io = world.io()
+            try fs::mkdir(DIR, io_cut)
+            try fs::mkdir(PLJ_DIR, io_cut)
+            try write_file(JOURNAL_PATH, log[..<usize(p.end)], io_cut)
+            var model = Model{ .. }
+            for change in records[..<(i + 1)] {
+                model->apply(change.rec, change.start)
+                try change.rec.redo(model, DIR, io_cut)
+            }
+            try cut_and_check(null, seed, io_cut)
+            var after: Cache = try cache(false, io_cut)
+            small.get(mut after, 0, io_cut)
+            big.get(mut after, 0, io_cut)
+            try recover(mut after, io_cut)
+            repairs += after.stats().rebuilds
+            (own after).close(io_cut)
+        }
+    }
+    testing::expect(repairs > 0)  // first manifest survived, sparse grow did not
+}
+
+test "power loss can undo a wipe or leave a partial new epoch" {
+    var outcomes = Tally.new()
+    var old = Batch{ .. }
+    old->add(0, 97)
+    var fresh = Batch{ .. }
+    fresh->add(1, 97)
+    for seed in 0..<SEEDS {
+        let world = testing::World.new(seed)
+        let io: std::Io = world.io()
+        try prime(false, io)
+        let original: ?core::Manifest = try root(io)
+        // Lose the root without syncing its removal. A wipe reuses both index.1 and seg.1.
+        var d: Pld = try locked_disk(DIR, io)
+        try d->remove(core::Name.Manifest, io)
+        d->unlock_writer(io)
+        var writer: Cache = try cache(false, io)
+        try fresh.put(mut writer, io)
+        testing::expect(writer.stats().wipes == 1 && writer.stats().rolls == 0)
+        (own writer).close(io)
+        try power_loss(DIR, seed, io)
+        var after: Cache = try cache(false, io)
+        let restored: usize = old.get(mut after, 0, io)
+        let kept: usize = fresh.get(mut after, 0, io)
+        let bytes: ?List<u8> = try contents(DIR, core::Name.Manifest, io)
+        if bytes == null || core::Manifest.decode(bytes) == null {
+            outcomes->add("lost")
+            testing::expect(restored + kept == 0)
+        } else if core::Manifest.decode(bytes) == original {
+            outcomes->add("old")
+            testing::expect(restored == 1 && kept == 0)
+        } else {
+            outcomes->add("new")
+            testing::expect(restored == 0)
+        }
+        try recover(mut after, io)
+        (own after).close(io)
+    }
+    outcomes.expect_only(["old", "lost", "new"])
+}
+
 // Run the very same publish to completion once to count its mutations (including
 // syncs and removes of leftovers), then kill at each one. No hardcoded step numbers.
 fn publish_once(args: []String, io: std::Io) u8!std::IoError {
     var s: Cache = try cache(true, io)
+    if args[2] == "create" {
+        // Finish a publish in the unsynced epoch before the batch that rolls.
+        var small = Batch{ .. }
+        small->add(0, 97)
+        if small.put(mut s, io).error != null {
+            return 1
+        }
+        testing::expect(s.stats().rolls == 0)
+    }
     let b: Batch = script(0, 2, 0)
     b.get(mut s, 0, io)
     if b.put(mut s, io).error != null {

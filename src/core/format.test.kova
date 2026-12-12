@@ -419,6 +419,15 @@ test "max_log2_slots vectors at every power-of-two edge" {
     }
 }
 
+test "a small first batch limits the initial index but a large one can use the budget" {
+    let b: u64 = 268435456
+    testing::expect(creation_log2_slots(5000, b) == 16)
+    testing::expect(creation_log2_slots(26214, b) == 16)
+    testing::expect(creation_log2_slots(26215, b) == 17)
+    testing::expect(creation_log2_slots(u64.MAX, b) == 19)
+    testing::expect(creation_log2_slots(1, MIN_BUDGET) == 11)
+}
+
 test "initial_log2_slots vectors" {
     for c in SIZES {
         testing::expect(initial_log2_slots(c.budget) == c.initial_log2)

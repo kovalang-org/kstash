@@ -45,7 +45,7 @@ The library only ever creates, renames or removes these names inside `v1/`:
 |---|---|---|---|
 | `write.lock` | writer lock (`flock`, exclusive) | never (empty) | forever |
 | `manifest` | the store's root: window, index, budget | replaced by rename of `manifest.tmp` | until replaced |
-| `manifest.tmp` | next manifest | created fresh, synced, renamed | |
+| `manifest.tmp` | next manifest | created fresh, synced except for the first manifest, renamed | |
 | `index.<id>` | the hash index: slots only | created fresh by a rebuild; then slot runs by `pwrite` under the lock | until a manifest names `index.<id+1>` |
 | `seg.<gen>` | append-only records | created fresh by a roll; appended under the lock | until `gen < oldest` (eviction) |
 
@@ -131,20 +131,25 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
 - **Insert**: the first slot in the probe that is empty or dead and not taken by this batch. None within 128 →
   the insert is dropped (`dropped`). Slots are never emptied (only a rebuild clears them), so a reader stopping at
   an empty slot misses no live entry.
-- **Size**: at creation, `nslots` = the smallest power of two ≥ ⌈2 × `B` / 1 KiB⌉, clamped to [`2¹⁰`, `cap`].
-  `cap` is the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. A rebuild targets 2.5 × live
-  entries rounded up to a power of two and clamped to [creation size, `cap`] for the manifest's `B`: a repair
-  with few survivors must still leave room for the next cold batch. Grow to the target immediately; shrink to it
-  only if it is at most ¼ of the current slot count or the current index exceeds `cap`. Otherwise keep the
-  current size: halving the index can admit just enough extra segments to double it again at the next rebuild.
+- **Size**: the budget-based size is the smallest power of two ≥ ⌈2 × `B` / 1 KiB⌉, clamped to [`2¹⁰`, `cap`].
+  `cap` is the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. At creation use the smaller of
+  the budget-based size and `max(2¹⁶, 2.5 × first batch entries)` rounded up to a power of two. This starts a
+  default store with 5,000 entries at 1 MiB of slots instead of 8 MiB, but allows larger first batches.
+  A rebuild targets 2.5 × live entries rounded up to a power of two and clamped to [budget-based size, `cap`]
+  for the manifest's `B`: grow straight to that floor rather than rebuilding at each doubling; a repair with few
+  survivors still leaves room for the next cold batch. Grow to the target immediately; shrink to it only if it
+  is at most ¼ of the current slot count or the current index exceeds `cap`. Otherwise keep the current size:
+  halving the index can admit just enough extra segments to double it again at the next rebuild.
   Why small at creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it
   37% slower (*prototype*). Why capped: a rebuild holds the whole new table in memory: `16 × (nslots + 128)`
   bytes, at most `min(B / 8, 256 MiB) + 2 KiB` including the tail. It also needs that much extra disk until
   the manifest switch is durable and the old index can be removed (I8, I9).
   Past the cap, small values get dropped inserts (misses), never more disk or memory. Sizes at the cap (200 B
   values, `B` = 2 GiB) → 2²⁴ slots, ~6.7M live entries.
-- **Rebuild due** when, at the end of a publish, sampled occupancy > 0.75 (non-empty, live or dead, share of 8
-  index pages of 256 slots), or the index is above the cap for the manifest's `B`. At the cap, occupancy triggers a
+- **Rebuild due** when, at the end of a publish, sampled occupancy exceeds ½ below the budget-based size or
+  ¾ otherwise (non-empty, live or dead, share of 8 index pages of 256 slots), or the index is above the cap for
+  the manifest's `B`. Grow the smaller table early: at ¾ full, a batch can already lose inserts to the probe
+  bound, and it costs the same one rebuild to grow to the floor at ½. At the cap, occupancy triggers a
   rebuild only if ≥ ¼ of the sampled slots are dead: a rebuild at the same size frees only dead slots, which appear
   only at rolls (without this, a full index at the cap is rewritten at every publish). The pages are drawn from the
   batch's first `fp`: deterministic in simulation, uniform since `fp` is. Why sampling: dead slots are reused only
@@ -271,8 +276,11 @@ on garbage.
   its next refresh, §12).
 - **I9 Window before unlink.** A segment is unlinked only after a manifest with `oldest` past it is durable (the
   directory synced); an index only after one naming its successor is.
-- **I10 Every manifest written is valid** (§3), and names only files whose contents and directory entries are
-  durable.
+- **I10 Every manifest written is valid** (§3). Before each roll or rebuild renames its manifest, the new
+  manifest's bytes, the index at the size it names and the directory entries it needs are durable (not later
+  slot writes or segment data, §11). Only the epoch's first rename (`active = index_id = 1`) needs no syncs.
+  The first roll syncs `index.1` if still named; a rebuild syncs its replacement instead. The initial manifest
+  itself never needs to become durable.
 - **I11 Sweep.** After a roll, `v1/` holds `seg.<g>` only for `g` in the window, `index.<index_id>`, `manifest`,
   `write.lock`, and names that aren't kstash's: orphans of crashed rolls, evictions and rebuilds are gone.
 - **I12 Copy out.** No API returns a pointer or view into a mapping; values are copied into caller buffers.
@@ -327,16 +335,22 @@ Without the lock:
 2. Serialise the rest as records, `gen` left 0, `check` computed. Why outside: the lock is held ~2.6 ms per 5,000
    cold records by every later writer at K = 12 (prototype); checksumming 5 MB inside it would add ~1 ms each.
 
-Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put is dropped, `KSTASH_ERR_BUSY`).
-`FsDisk` bounds each lock attempt to 1 ms within that deadline: std's backoff otherwise grows to 50 ms and can
-miss enough handoffs between short publishes to starve a writer for a second.
+If no records or pending promotions remain, return without the lock. Otherwise try for the lock in slices of
+at most 3 ms. After each busy slice, refresh as a reader and recheck without the lock: discard verified hits,
+compact the batch, and return if nothing remains. This lets concurrent publishers verify shared keys in parallel.
+One `lock_timeout` (default 1 s, zero still tries once) covers all attempts including rechecks. Even the last
+busy slice gets a recheck, which can finish past the deadline; then no further lock attempt, `KSTASH_ERR_BUSY`
+if work remains. `lock_wait_ns` includes these rechecks. `FsDisk` bounds individual waits within a slice to
+1 ms: std's longer backoff can miss enough handoffs to starve a writer.
+
+Under the lock:
 
 3. Refresh: re-read the manifest. Not found, or content invalid → create (10.6). A read error → the put fails
    (`KSTASH_ERR_IO`); never a wipe on an error. Open `index.<index_id>` with `open_write`, every publish (the
    handle's read view may hold a file removed or damaged since); not found or wrong size → rebuild from segments
    (§5); a read error → the put fails. Open `seg.<active>` with `open_write` (not found → `create` it); `end` =
    its size rounded up to 8 (skips a torn tail).
-4. Recheck each key with a get against the fresh view, unless this hold just wiped the store (a rebuilt index is
+4. Recheck each remaining key against the fresh view unless this hold just wiped the store (a rebuilt index is
    rechecked); drop those present; compact the buffer in place. With at least one key per 128 slots, first read
    the home slots in reads of up to 64 KiB through step 3's `open_write` handle (I15), saving a `pread` per key:
    only each probe's first slot comes from them; the probe bound and verification are unchanged.
@@ -360,7 +374,9 @@ bytes or unverifiable slots (misses).
 
 0. If `active + 1` would reach 2⁶³ (only a crafted manifest gets there), wipe (10.6) instead: no valid manifest
    follows it (I10).
-1. If `sync_seal`: sync the active segment.
+1. If `active = index_id = 1`, sync the initial index: a directory sync alone would persist its name but
+   not its size. A rebuild before this roll has already synced its replacement. If `sync_seal`, sync the active
+   segment.
 2. Remove any `seg.<active+1>`, create it fresh.
 3. Sum the live segments' sizes (saturating).
 4. `oldest'` = advance `oldest` while `sealed + S + index + 64 > B` (64: the manifest) or
@@ -383,8 +399,9 @@ bytes or unverifiable slots (misses).
 
 Under the writer lock, if the manifest is missing or invalid (garbage, another format version inside `v1/`),
 not a regular file, or has no valid successor (§10.4–10.5): remove `manifest` explicitly, then all kstash files
-returned by `list` (§15; never `write.lock`). Create `index.1` as in 10.5 and a manifest with a fresh `epoch`
-(random from `io`: seeded in simulation), `oldest = active = 1`. It is a cache: starting empty is always correct.
+returned by `list` (§15; never `write.lock`). Create `index.1`, grow it to size, write the first manifest
+(10.7) with a fresh `epoch` (random from `io`: seeded in simulation), `oldest = active = 1`. No syncs: there is
+no earlier work in this epoch to protect and starting empty is always correct.
 
 Why remove `manifest` by name: `list` skips non-regular files and a rename cannot replace a directory. For an
 index, segment or `manifest.tmp`, `create` already removes any leftover at the name it needs. These removals
@@ -392,11 +409,11 @@ clear links, FIFOs and empty directories but never descend into a directory: a n
 
 ### 10.7 Manifest write
 
-Remove `manifest.tmp`; create it; write 64 bytes; sync it; sync the directory (makes the files the manifest names,
-created since the last sync, durable: I10); rename to `manifest`; sync the directory (makes the switch durable
-before anything is unlinked: I9). Unlike a wipe, rolls and rebuilds never unlink `manifest` first: readers see
-the old or the new manifest, never a gap or a mix (rename is atomic). A manifest that isn't valid (§3) is never
-written: the write fails instead (I10).
+Create `manifest.tmp` fresh; write 64 bytes. For the epoch's first manifest, rename to `manifest` and stop.
+Otherwise sync it; sync the directory (persist the names: I10); rename to `manifest`; sync the directory (make
+the switch durable before anything is unlinked: I9). Unlike a wipe, rolls and rebuilds never unlink `manifest`
+first: readers see the old or the new manifest, never a gap or a mix (rename is atomic). An invalid manifest
+(§3) is never written: the write fails instead (I10).
 
 ## 11. Crash and race safety
 
@@ -414,6 +431,10 @@ work stays visible (as hits) and so that the root survives.
 | `index.<id+1>` created, manifest not switched | old index | the next rebuild removes and recreates it; else the sweep removes it |
 | manifest switched, old index not removed | stale index until refresh: misses for newer entries | sweep removes it |
 | wiped and recreated (epoch changes) | its old view until refresh; records still verify (I1) | — |
+| power lost before the first durable switch: manifest absent, short or corrupt | misses | wipe and create |
+| same, first manifest survives but index missing or short | misses | rebuild from surviving segments |
+| same, index right size but slots or records lost | verified hits or misses | append, recreating a missing active segment |
+| wipe lost: old manifest or files resurface, possibly mixed with new files | only verified records hit, even across epochs (I1) | use the surviving valid root, repairing as above; sweep orphans at roll |
 
 - `kill -9` leaves the page cache, so a killed writer's completed writes stay; the kernel releases its `flock`.
   A write cut short by the kill is a torn record or slot run: misses. Prototype: 49 kills (31 random, 15 at each
@@ -426,25 +447,27 @@ work stays visible (as hits) and so that the root survives.
 
 ### Power loss
 
-Synced: a new index before any manifest names it; each manifest before its rename, with the directory synced
-before the rename (the files it names) and after (the switch); a sealed segment only with `sync_seal`. Nothing
-else: a publish never syncs.
+Creation and wipe do not sync (I10). Until the first roll or rebuild completes, the entire epoch can be lost
+(table above). Even after the directory sync before the first switch, the initial manifest's **name** can be
+stable but its bytes lost. Between the first switch's rename and its final directory sync, either that initial
+root or the fully synced successor may survive. A right-sized index is never proof of a hit: even a stale
+slot must lead to a record that verifies (§10.2).
 
-Lost after power loss: unsynced segment data and slot writes (on Linux, typically the last ~30 s of puts), any
-directory change since the last manifest switch. What comes back is still a store:
+After a durable switch and until a wipe, unsynced segment data and slot writes (on Linux, typically the last
+~30 s of puts) and directory changes since that switch can still be lost:
 
-- Manifest: the last one switched, or the one before (power lost between rename and the sync after it): both
-  whole and valid (I10).
-- Index named by it: durable, right size (I10); its later slot writes may be lost or point at lost record bytes →
+- Manifest: the last durable one or a newer one renamed into place (power lost between rename and the sync
+  after it): both whole and valid (I10).
+- Index named by it: durable, right size (I10); later slot writes may be lost or point at lost record bytes →
   misses.
 - Segments: may be shorter or have zero-filled holes; a record torn at a sector boundary fails `check` (§8).
 - Segments created since the last switch may vanish (the writer recreates `seg.<active>`); unlinks after a switch
   may be undone (the sweep removes them again).
 
-Cost: 3 syncs per roll (+1 with `sync_seal`), 4 per rebuild, roughly one roll per `S` bytes written; none per
-publish. Why not sync data: a lost entry is a miss, and syncing 8 MiB per roll would cost ~10–50 ms inside the
-lock. `sync_seal` is for users who want a warm cache after power loss. On macOS the OS layer syncs with
-`F_FULLFSYNC`.
+Cost: 3 syncs per roll (+1 for the initial index on its first roll, +1 with `sync_seal`), 4 per rebuild,
+roughly one roll per `S` bytes written; none otherwise. Why not sync data: a lost entry is a miss, and syncing
+8 MiB per roll would cost ~10–50 ms inside the lock. `sync_seal` is for users who want a warm cache after
+power loss. On macOS the OS layer syncs with `F_FULLFSYNC`.
 
 ## 12. Concurrency within a process
 
@@ -651,7 +674,9 @@ hit with no shared state: right bytes or a miss.
      its call whole (no short write, no pages dropped by a failed fsync); an fsync making its own file's name
      durable ahead of earlier directory changes (btrfs, ext4 `fast_commit`: 7); losing `v1/` or `write.lock`;
      stale blocks in place of lost data.
-   - Checks after each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
+   - Replay every mutation prefix of creation through the first roll, including the syncs, with power loss at
+     each. Also cut power after a wipe reuses the old names: the old root, no valid root and the new root all
+     occur. After each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
    - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
 5. **Real OS** (`tests/real_os.py`, Linux): crash loop (random `kill -9` beside edit builds and verifying
    readers; separately, replay identical puts and kill after each successful create, lock, mutation and sync,

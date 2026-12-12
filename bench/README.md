@@ -76,8 +76,10 @@ row is created once, not inserted (ignored) at every open, which took the writer
 
 Durability after power loss or OS crash:
 
-- `kstash`: syncs new indexes, and the manifest and directory at each roll (about every 8 MiB written,
-  `DESIGN.md` §11), not segment data (unless `KSTASH_SYNC_SEAL`): recent entries may be misses.
+- `kstash`: no syncs at creation. Until the first roll or rebuild the entire store may be lost. Syncs the
+  initial index on the first roll if still in use, each replacement index at rebuild, the manifest and
+  directory at each roll or rebuild, and sealed segments only with `KSTASH_SYNC_SEAL` (`DESIGN.md` §11).
+  Lost entries read as misses.
 - `sqlite`, `sqlite16k`: `synchronous=NORMAL`: most commits don't sync. Checkpoints sync the WAL and database;
   reusing the WAL can sync its header. Recent commits may be lost; the database stays consistent.
 - `lmdb`: `MDB_NOSYNC` without `MDB_WRITEMAP` never syncs: a system crash may lose recent commits or corrupt the
@@ -107,7 +109,7 @@ all-hit builds, "median / p95" over all builds of the step.
   wouldn't show, so each build fails if, after its publish, it holds
   one of anything but a lock or shared-memory file (`-shm`, `.lck`, `lock.mdb`, `.lock`).
 - **lock waits**: waits for the writer lock and their total, over all builds of K = 12 (SQLite's busy handler
-  polls: count = sleeps; the others block: count = waits > 50 µs).
+  polls: count = sleeps; the others count waits > 50 µs, including kstash's rechecks while waiting).
 - **syscalls per edit build**: `strace -f -c` of one extra K = 1 edit (libc start and exit included); excluded
   from timing samples.
 - **disk after the fill**: `du` of the store after writing 4.7 budgets (the budget is 256 MiB).
@@ -154,96 +156,114 @@ This is a copy of the Kova build-cache workload's harness, cut down to the store
 
 ## Results
 
-2026-12-13 00:24, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2,
+2026-12-13 01:03, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2,
 Kova e3cc604db (`--release`). `nice -n 10 bench/gate.py kstash sqlite sqlite16k lmdb mdbx`, defaults, 256 MiB,
-517 s. Load before: 2.8; after each backend: 1.8–5.1. Cells: run 1 · run 2 (reverse backend order).
+519 s. `uptime` before: 5.40 / 3.92 / 2.53, just after a separate race suite finished. One-minute load after
+backends: 3.6–4.9. A RAID check ran on separate disks; 5 s CPU samples found no other heavy user process.
+Cells: run 1 · run 2 (reverse backend order).
 
-**Gate: fail.** kstash beat both SQLite configurations on every judged row except cold publish. There it lost
-to 16 KiB pages at K = 1 and 4 in both runs, to 4 KiB pages at K = 4 in run 2, and to both at K = 12 in run 2.
-Against LMDB it won both full-store lookup rows but lost small-store and all three edit lookup rows in both
-runs. Mean bytes written per edit: 1,794 / 2,361 / 2,418 B at K = 1 / 4 / 12 in both runs. Both disk sizes
-were below budget. No wrong reads, all-hit misses, errors or failed processes in the bench.
+**Strict gate: fail.** The harness reports three failures, all in run 2:
+
+- **SQLite: pass.** kstash beat both page sizes on every judged row in both runs: lookups, open, cold publish,
+  edit lookups, publish and total, bytes written, syscalls, disk, fill throughput and longest batch.
+- **LMDB: pass on all three all-hit rows and K = 12 edits; fail on K = 1 and 4 edits.** In run 1 kstash won
+  every lookup row. In run 2 the two losing medians were 1,963 vs 1,962.5 µs and 1,607 vs 1,573 µs respectively.
+  Both gaps (≤ 2.2%) are consistent with the mapped-read costs below, but the profile does not establish
+  that compiler overhead alone explains either difference.
+- **Space and writes: pass.** Apparent and allocated disk 246 MiB, below the 281.6 MiB limit. Mean bytes written
+  per edit 1,794 / 2,361 / 2,432 at K = 1 / 4 / 12 in each run, below 4,096 B. Max 14.7 KiB.
+- **Correctness and process exits:** zero wrong reads, all-hit misses or reported operation errors across the
+  matrix. No kstash process failed. Two libmdbx edit processes exited 2 on open (`lck_seize`, error 11,
+  `Resource temporarily unavailable`); their samples are absent. This fails the all-backend process check.
 
 | | kstash | sqlite | sqlite16k | lmdb | mdbx |
 |---|---|---|---|---|---|
-| lookups, 5k-entry store (ms, fresh process, median (min)) | 1.78 (1.67) · 2.05 (1.76) | 3.44 (3.27) · 3.52 (3.23) | 3.20 (2.96) · 3.37 (2.97) | 1.49 (1.37) · 1.40 (1.26) | 1.57 (1.42) · 1.43 (1.26) |
-| lookups, full store, scattered | 5.47 (5.13) · 5.25 (4.91) | 17.2 (16.2) · 17.1 (16.7) | 13.8 (13.5) · 13.5 (13.1) | 8.25 (7.68) · 8.26 (7.99) | 7.14 (6.74) · 6.94 (6.49) |
-| lookups, full store, published together | 2.11 (2.02) · 2.12 (2.07) | 11.2 (10.9) · 11.1 (10.8) | 6.95 (6.70) · 7.12 (6.64) | 6.86 (6.18) · 7.36 (6.77) | 6.82 (6.12) · 7.19 (6.60) |
-| open, 5k-entry store (ms, median (min)) | 0.10 (0.10) · 0.10 (0.10) | 0.34 (0.31) · 0.34 (0.32) | 0.34 (0.32) · 0.36 (0.32) | 0.08 (0.05) · 0.06 (0.05) | 8.18 (5.00) · 1.79 (1.23) |
-| open, full store, scattered | 0.11 (0.10) · 0.10 (0.10) | 0.40 (0.38) · 0.40 (0.39) | 0.40 (0.38) · 0.39 (0.37) | 0.06 (0.05) · 0.06 (0.06) | 1.37 (1.27) · 1.34 (1.27) |
-| open, full store, published together | 0.10 (0.08) · 0.10 (0.08) | 0.37 (0.35) · 0.39 (0.37) | 0.37 (0.36) · 0.36 (0.33) | 0.06 (0.06) · 0.06 (0.05) | 1.29 (1.16) · 1.30 (1.25) |
+| lookups, 5k-entry store (ms, fresh process, median (min)) | 1.97 (1.72) · 1.66 (1.43) | 4.07 (3.80) · 4.11 (3.74) | 3.45 (3.19) · 3.60 (3.19) | 2.34 (1.95) · 2.17 (1.88) | 1.62 (1.42) · 2.10 (1.22) |
+| lookups, full store, scattered | 5.74 (5.59) · 6.12 (5.26) | 17.1 (16.7) · 17.3 (16.7) | 15.9 (14.9) · 14.1 (13.6) | 8.33 (7.94) · 8.35 (8.01) | 7.40 (6.75) · 6.69 (6.28) |
+| lookups, full store, published together | 2.56 (2.10) · 2.51 (2.34) | 12.8 (11.5) · 11.3 (10.5) | 8.27 (6.82) · 7.50 (6.69) | 8.38 (7.98) · 8.40 (7.88) | 7.62 (6.92) · 7.64 (6.75) |
+| open, 5k-entry store (ms, median (min)) | 0.12 (0.10) · 0.10 (0.09) | 0.41 (0.35) · 0.43 (0.37) | 0.35 (0.33) · 0.38 (0.33) | 0.07 (0.06) · 0.07 (0.06) | 5.92 (5.37) · 1.91 (1.35) |
+| open, full store, scattered | 0.11 (0.10) · 0.11 (0.10) | 0.40 (0.39) · 0.40 (0.39) | 0.43 (0.41) · 0.40 (0.36) | 0.06 (0.06) · 0.06 (0.05) | 1.40 (1.33) · 1.62 (1.49) |
+| open, full store, published together | 0.10 (0.10) · 0.11 (0.09) | 0.43 (0.38) · 0.39 (0.35) | 0.41 (0.34) · 0.38 (0.34) | 0.07 (0.06) · 0.07 (0.06) | 1.86 (1.22) · 8.62 (5.50) |
 | misses in all-hit builds (small / scattered / together) | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 | 0 / 0 / 0 · 0 / 0 / 0 |
-| cold publish K = 1 (ms, median / p95) | 21.1 / 21.3 · 30.1 / 32.2 | 32.9 / 38.0 · 33.1 / 33.7 | 21.0 / 24.6 · 21.2 / 28.8 | 7.79 / 8.26 · 7.90 / 9.09 | 8.52 / 8.88 · 8.26 / 8.66 |
-| cold publish K = 4 | 26.5 / 33.8 · 63.8 / 70.6 | 30.3 / 34.8 · 30.0 / 34.1 | 18.6 / 24.3 · 28.7 / 34.3 | 12.7 / 18.4 · 12.7 / 20.0 | 13.5 / 36.9 · 14.7 / 25.1 |
-| cold publish K = 12 | 43.0 / 64.3 · 56.3 / 92.3 | 53.8 / 83.9 · 51.4 / 74.8 | 47.3 / 78.3 · 48.0 / 80.1 | 30.5 / 53.7 · 30.4 / 54.5 | 80.1 / 150.8 · 54.3 / 109.4 |
-| edit lookups K = 1 | 1.85 / 2.17 · 1.86 / 2.27 | 3.75 / 4.69 · 3.68 / 4.25 | 3.48 / 4.25 · 3.39 / 4.11 | 1.43 / 1.84 · 1.40 / 1.84 | 1.75 / 2.17 · 1.40 / 1.85 |
-| edit lookups K = 4 | 1.70 / 2.19 · 1.83 / 2.17 | 3.88 / 4.41 · 3.82 / 4.27 | 3.51 / 4.00 · 3.68 / 4.16 | 1.64 / 2.03 · 1.72 / 2.65 | 1.79 / 2.11 · 1.63 / 2.00 |
-| edit lookups K = 12 | 2.56 / 3.14 · 2.51 / 3.20 | 6.41 / 7.32 · 5.97 / 7.03 | 5.71 / 6.61 · 6.10 / 7.11 | 2.16 / 3.44 · 2.07 / 3.25 | 2.26 / 4.25 · 2.21 / 3.14 |
-| edit publish K = 1 | 0.07 / 0.09 · 0.07 / 0.10 | 0.09 / 0.45 · 0.09 / 0.20 | 0.14 / 1.29 · 0.14 / 1.37 | 0.09 / 0.12 · 0.08 / 0.11 | 0.07 / 0.10 · 0.06 / 0.08 |
-| edit publish K = 4 | 0.08 / 1.18 · 0.08 / 2.20 | 1.41 / 1.90 · 1.05 / 2.13 | 1.75 / 2.58 · 1.34 / 2.87 | 0.13 / 0.36 · 0.14 / 0.36 | 0.17 / 14.5 · 0.10 / 0.25 |
-| edit publish K = 12 | 0.10 / 2.27 · 0.11 / 3.36 | 0.72 / 5.10 · 0.88 / 4.41 | 0.91 / 4.96 · 1.05 / 7.46 | 0.17 / 0.66 · 0.21 / 0.62 | 0.12 / 15.4 · 0.17 / 18.7 |
-| edit build, store total K = 1 (open+lookups+publish+close) | 2.21 / 2.59 · 2.22 / 2.66 | 4.48 / 5.76 · 4.46 / 5.22 | 4.31 / 6.59 · 4.19 / 6.72 | 1.64 / 2.08 · 1.63 / 2.03 | 7.87 / 12.6 · 3.24 / 4.02 |
-| edit build, store total K = 4 | 2.13 / 3.54 · 2.22 / 4.12 | 5.39 / 6.27 · 5.22 / 7.67 | 5.52 / 6.60 · 5.31 / 6.92 | 1.97 / 2.37 · 2.06 / 3.02 | 7.48 / 20.9 · 2.13 / 3.45 |
-| edit build, store total K = 12 | 3.06 / 5.65 · 3.01 / 6.58 | 7.79 / 11.9 · 7.31 / 12.2 | 7.14 / 11.7 · 7.74 / 13.3 | 2.72 / 4.57 · 2.66 / 4.07 | 3.06 / 20.1 · 3.21 / 22.3 |
-| written per edit build K = 1 (KiB, median / mean / max) | 1.0 / 1.8 / 8.7 · 1.0 / 1.8 / 8.7 | 24.1 / 24.6 / 36.2 · 24.1 / 24.6 / 36.2 | 80.1 / 100.7 / 384.1 · 80.1 / 100.7 / 384.1 | 52.1 / 51.0 / 72.1 · 52.1 / 51.5 / 72.1 | 48.2 / 52.1 / 76.2 · 48.2 / 52.5 / 76.2 |
-| written per edit build K = 4 | 1.2 / 2.3 / 14.7 · 1.2 / 2.3 / 14.7 | 36.2 / 55.9 / 772.2 · 36.1 / 54.3 / 772.1 | 112.1 / 142.3 / 1360.1 · 112.2 / 140.1 / 1360.1 | 60.1 / 58.9 / 84.1 · 56.1 / 58.7 / 84.1 | 64.2 / 62.4 / 92.2 · 60.2 / 61.9 / 88.2 |
-| written per edit build K = 12 | 1.4 / 2.4 / 14.7 · 1.4 / 2.4 / 14.7 | 32.2 / 46.1 / 876.2 · 32.2 / 43.6 / 952.1 | 96.1 / 119.4 / 944.1 · 96.1 / 116.9 / 992.1 | 60.1 / 60.3 / 84.1 · 62.1 / 63.3 / 96.1 | 56.2 / 57.2 / 80.2 · 62.2 / 61.9 / 96.4 |
-| lock waits K = 12 (count / ms, all builds) | 54 / 614 · 54 / 871 | 3012 / 766 · 3225 / 818 | 3021 / 771 · 3144 / 794 | 122 / 540 · 141 / 566 | 99 / 1779 · 139 / 1328 |
+| cold publish K = 1 (ms, median / p95) | 5.65 / 5.83 · 5.84 / 9.07 | 33.4 / 36.6 · 34.5 / 40.8 | 21.5 / 22.3 · 20.7 / 21.7 | 8.51 / 8.90 · 8.82 / 9.80 | 9.03 / 9.34 · 9.41 / 10.6 |
+| cold publish K = 4 | 10.8 / 13.8 · 11.0 / 13.9 | 31.2 / 35.3 · 34.3 / 37.2 | 29.6 / 37.1 · 28.3 / 33.5 | 14.3 / 20.2 · 16.1 / 22.5 | 15.1 / 25.6 · 16.3 / 26.5 |
+| cold publish K = 12 | 18.3 / 37.5 · 21.0 / 79.5 | 51.7 / 76.8 · 51.5 / 83.4 | 51.7 / 82.7 · 41.3 / 71.8 | 31.8 / 57.2 · 31.5 / 54.9 | 54.0 / 107.0 · 57.1 / 113.0 |
+| edit lookups K = 1 | 1.80 / 2.12 · 1.96 / 2.17 | 4.21 / 5.03 · 3.96 / 4.64 | 3.98 / 4.36 · 3.60 / 4.24 | 1.88 / 2.42 · 1.96 / 2.31 | 1.98 / 2.49 · 1.71 / 2.57 |
+| edit lookups K = 4 | 1.49 / 1.81 · 1.61 / 2.06 | 4.09 / 5.30 · 4.11 / 5.29 | 3.87 / 4.44 · 4.01 / 4.58 | 1.98 / 2.39 · 1.57 / 1.99 | 1.74 / 1.96 · 1.94 / 2.45 |
+| edit lookups K = 12 | 2.36 / 2.90 · 2.22 / 2.78 | 6.56 / 7.39 · 6.28 / 7.78 | 6.09 / 7.15 · 6.27 / 6.93 | 2.71 / 3.67 · 2.68 / 3.68 | 2.65 / 4.05 · 2.73 / 3.96 |
+| edit publish K = 1 | 0.07 / 0.10 · 0.09 / 0.12 | 0.12 / 0.20 · 0.11 / 0.32 | 0.19 / 1.11 · 0.15 / 1.59 | 0.09 / 0.13 · 0.09 / 0.13 | 0.07 / 0.10 · 0.07 / 0.10 |
+| edit publish K = 4 | 0.07 / 1.16 · 0.07 / 1.14 | 1.40 / 1.89 · 1.47 / 4.70 | 1.56 / 2.15 · 1.59 / 3.41 | 0.14 / 0.44 · 0.12 / 0.27 | 0.14 / 1.10 · 0.13 / 0.99 |
+| edit publish K = 12 | 0.10 / 1.20 · 0.11 / 2.25 | 0.80 / 5.18 · 0.93 / 6.17 | 1.04 / 7.65 · 0.57 / 6.66 | 0.14 / 0.43 · 0.15 / 0.66 | 0.13 / 20.1 · 0.12 / 17.8 |
+| edit build, store total K = 1 (open+lookups+publish+close) | 2.03 / 2.40 · 2.21 / 2.46 | 5.10 / 6.06 · 4.75 / 5.79 | 4.93 / 5.89 · 4.46 / 6.01 | 2.13 / 2.68 · 2.20 / 2.56 | 3.72 / 8.36 · 3.81 / 4.80 |
+| edit build, store total K = 4 | 1.73 / 3.11 · 1.90 / 2.87 | 5.65 / 7.16 · 5.77 / 9.77 | 5.74 / 6.86 · 5.87 / 7.73 | 2.35 / 2.82 · 1.87 / 2.33 | 3.31 / 4.01 · 3.40 / 4.56 |
+| edit build, store total K = 12 | 2.70 / 4.34 · 2.57 / 4.45 | 8.00 / 11.9 · 7.88 / 13.0 | 7.77 / 14.1 · 7.37 / 13.3 | 3.14 / 5.18 · 3.14 / 5.79 | 3.49 / 24.0 · 3.48 / 25.3 |
+| written per edit build K = 1 (KiB, median / mean / max) | 1.0 / 1.8 / 8.7 · 1.0 / 1.8 / 8.7 | 24.1 / 24.6 / 36.2 · 24.1 / 24.6 / 36.2 | 80.1 / 100.7 / 384.1 · 80.1 / 100.7 / 384.1 | 52.1 / 51.2 / 72.1 · 52.1 / 50.7 / 72.1 | 48.2 / 52.2 / 76.2 · 48.2 / 51.4 / 76.2 |
+| written per edit build K = 4 | 1.2 / 2.3 / 14.7 · 1.2 / 2.3 / 14.7 | 36.2 / 56.5 / 768.3 · 40.2 / 57.8 / 756.1 | 112.1 / 141.5 / 1312.1 · 112.1 / 141.1 / 1056.1 | 60.1 / 58.7 / 84.1 · 58.1 / 58.3 / 88.1 | 60.2 / 62.6 / 92.2 · 64.2 / 63.3 / 88.2 |
+| written per edit build K = 12 | 1.4 / 2.4 / 14.7 · 1.4 / 2.4 / 14.7 | 32.2 / 45.6 / 904.2 · 32.2 / 43.3 / 956.2 | 96.1 / 115.7 / 896.1 · 96.1 / 116.3 / 832.1 | 64.1 / 62.4 / 96.1 · 64.1 / 62.9 / 92.1 | 56.2 / 57.7 / 84.2 · 60.2 / 61.4 / 100.2 |
+| lock waits K = 12 (count / ms, all builds) | 39 / 277 · 51 / 699 | 3012 / 770 · 3077 / 782 | 3158 / 811 · 2707 / 689 | 55 / 576 · 85 / 550 | 78 / 1310 · 56 / 1375 |
 | syscalls per edit build (whole process) | 170 · 170 | 384 · 384 | 268 · 268 | 152 · 152 | 238 · 238 |
-| disk after the fill (MiB, apparent) | 246 · 246 | 315 · 315 | 312 · 310 | 550 · 551 | 544 · 544 |
-| disk after the fill (MiB, allocated) | 246 · 246 | 315 · 315 | 312 · 310 | 550 · 551 | 544 · 544 |
-| publish per entry, first budget of the fill (µs) | 20.0 · 27.5 | 95.1 · 84.7 | 112.4 · 123.8 | 31.2 · 30.8 | 203.0 · 206.8 |
-| publish per entry, last budget of the fill (µs) | 21.3 · 28.4 | 143.0 · 134.9 | 177.0 · 115.1 | 52.8 · 51.3 | 357.7 · 354.5 |
-| longest fill batch (ms) | 112.8 · 130.6 | 726.0 · 3929.4 | 1598.2 · 8636.2 | 113.2 · 161.5 | 911.1 · 1048.1 |
+| disk after the fill (MiB, apparent) | 246 · 246 | 319 · 317 | 310 · 312 | 549 · 549 | 544 · 544 |
+| disk after the fill (MiB, allocated) | 246 · 246 | 319 · 317 | 310 · 312 | 549 · 549 | 544 · 544 |
+| publish per entry, first budget of the fill (µs) | 19.5 · 36.0 | 108.4 · 97.8 | 126.8 · 127.3 | 32.6 · 32.5 | 199.8 · 208.3 |
+| publish per entry, last budget of the fill (µs) | 20.4 · 31.6 | 145.3 · 148.2 | 175.3 · 168.5 | 55.5 · 53.3 | 373.4 · 361.0 |
+| longest fill batch (ms) | 112.2 · 182.4 | 1184.2 · 945.2 | 997.0 · 1772.9 | 110.9 · 114.1 | 819.7 · 896.2 |
 | wrong reads | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
 | errors | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
-| crashed or failed processes | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
+| crashed or failed processes | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 2 |
 
-All K = 4 and 12 cold builds missed all 5,000 keys. Median cold lock wait was 18.1 · 54.8 ms at K = 4 and
-33.0 · 46.2 ms at K = 12. At K = 4 the first writer took 20.0 · 56.3 ms to publish, including just 0.1 ms
-waiting. The gate doesn't time individual syscalls; the profiles below cannot attribute that slow run.
+All kstash cold builds missed all 5,000 keys. Median time awaiting the lock, including rechecks, was
+4.33 · 4.27 ms at K = 4 and 10.57 · 11.63 ms at K = 12. In run 2 the slowest K = 12 cold publish spent
+72.89 of its 82.31 ms awaiting the lock. The gate does not time individual syncs.
 
 ### Where the time went
 
-Separate profiles on the same pin, **not** gate samples. Tracing all twelve cold writers made a lock wait
-exceed 1 s. So `strace -T` and `-c` below trace just one process at a time. Wall times come from timers around
-`pread`, `pwrite` and `fsync` in a temporary bench build and the library's lock counters. `getrusage` and
-monotonic timestamps bracket each lookup window and publish. Only `perf record -k mono -e cycles:u -c 61007`
-samples within those intervals count, excluding workload generation and the caller's hit checks. Percentages
-are approximate shares of user cycles, not wall time. The gate binary has no probes.
+**Cold publish.** Separate from the gate: alternate two release executables on fresh stores, reversing order
+on each pair. 30 pairs at K = 1, 12 at K = 4, 10 at K = 12. Each worktree runs as a fresh process. Median ms
+per process, including contention. Each row compares just that change against the preceding implementation;
+the last pairs both endpoints directly. Compare within rows: in particular, sync time varies between sessions.
 
-**Cold publish.** In alternating before/after tests (30 fresh K = 1 stores and 10 K = 12 groups each):
+| change | K = 1 | K = 4 | K = 12 |
+|---|---:|---:|---:|
+| defer creation barriers | 20.01 → 9.46 | 21.72 → 16.67 | 39.77 → 35.47 |
+| discard verified hits while waiting | 9.51 → 9.54 | 16.86 → 14.22 | 35.62 → 26.89 |
+| smaller first index, grow to the rebuild floor | 9.54 → 5.99 | 14.55 → 10.36 | 26.79 → 20.01 |
+| reserve batch metadata, skip probes without an index | 5.76 → 5.44 | 10.48 → 10.26 | 20.97 → 19.40 |
+| all four | 14.92 → 5.81 | 23.73 → 10.39 | 41.88 → 19.51 |
 
-- When the publish itself creates the store, its new index is all zeros. Reserving positions within the batch
-  suffices, and gaps in merged writes are zeros too. No need to read either (a rebuilt index is still read).
-  `strace -c`: 5,441 → 10 `pread64` calls at K = 1, including two at startup and eight occupancy samples. The 5,000 free-slot reads alone cost 5.80 ms before. Skipping
-  those reads and unnecessary merge reads took K = 1 publish from 19.37 to 13.17 ms.
-- Later writers at K = 12 recheck all 5,000 keys under the lock, even though most hit. They now gather home
-  slots in 64 KiB chunks from the writable descriptor, preserving input order, then probe collisions as usual. This
-  trades 5,000 small reads for 128 bulk reads plus collisions. We only do it for batches dense enough to read
-  at most 128 slots per key on average. With one-slot probes and fingerprint reuse, median later-writer lock
-  hold fell from 7.12 to 4.30 ms, publish including wait from 55.96 to 40.58 ms. No writer mapping or sync
-  change. The 1 ms retry cap keeps the existing 1 s deadline; the earlier 50 ms backoff could starve a filler.
+- Creation has no earlier work to protect. Keep the atomic manifest rename; drop all four syncs. The first
+  roll syncs the initial index before switching manifests, unless a rebuild has replaced and synced it already.
+  Power loss before that switch can lose the whole epoch (`DESIGN.md` §11). At K = 1 `strace -c` now sees
+  three `pwrite64` calls (manifest, segment, index), down from 433, and no `fsync`.
+- Waiters can verify shared records in parallel. After each busy 3 ms interval they refresh as readers and
+  compact the batch; only surviving keys need the locked recheck. A fully redundant batch needs no lock if
+  there are no promotions. These worktrees have private keys, so they generally still need it. Median K = 12
+  time awaiting the lock, **including** these checks: 30.81 → 11.60 ms across all four changes.
+- One sequential 8 MiB image instead of merged slot writes wasn't worth it. At K = 1 it took 9.19 vs 9.37 ms
+  and wrote 13.90 vs 11.38 MB including records; at K = 4 and 12 it took 18.84 and 31.47 vs 14.39 and 27.04 ms.
+  With 1 MiB of slots the same merge rule already gives a single index write and just 6.56 MB in total.
+  On later writers, closer slots mean more gap bytes copied but fewer calls (K = 12 median 573 → 925 kB,
+  331 → 84 writes). Bigger initial batches can start larger.
+- Simply lowering the rebuild floor to 1 MiB took four rebuilds (2, 4, 8, 16 MiB) in the 4.7-budget fill.
+  One scattered trial starting at 4 MiB and growing at ¾ occupancy failed the all-hit check (the experimental
+  script didn't distinguish a miss from an error or wrong hit); two repeat trials passed.
+  Instead, grow the small table at ½ occupancy directly to the existing budget-based floor. Keep the ¼-size
+  shrink threshold. In two opposite-order pairs against an 8 MiB start, scattered lookups were 5.57 · 5.60 vs
+  5.62 · 5.56 ms, with no misses. Longest fill batches were 83 · 99 vs 82 · 96 ms. First-budget µs/entry:
+  20.9 · 20.3 vs 18.8 · 20.6; last: 23.6 · 22.2 vs 20.8 · 23.8. The extra rebuild costs writes: two rebuilds
+  (8 + 16 MiB of slots) vs one (16 MiB), ~1,618 vs ~1,587 MiB total across the fillers (sampled `wchar`).
+  A separate trace of `pwrite` between index growth and sync confirmed the rebuild byte counts.
+- Before locking at K = 1, temporary monotonic timers around each part of record preparation (40 fresh
+  processes, medians, timer overhead included) measured 4.33 ms: 2.49 appending header, key, value and padding
+  to the batch, 0.97 computing both checks, 0.30 fingerprinting and deduplicating, 0.30 growing the record list,
+  0.15 probing the absent index. Reserving the entire byte buffer barely changed serialization (2.43 ms), and
+  would allocate for duplicates and rejected values. Reserve metadata instead. The gate binary has no added
+  instrumentation.
 
-Final build, separate cold profiles (25 stores at K = 1, eight groups at K = 12). Medians in ms, not additive;
-the `pwrite` columns separate large segment appends from smaller writes to the index and manifest.
-
-| writer | publish | outside lock, excluding wait | wait | held | fsync count / ms | bulk reads count / ms | free-slot reads count / ms | segment pwrite | other pwrites |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| K = 1 | 13.44 | 4.10 | 0.04 | 9.25 | 4 / 3.29 | 0 | 0 | 0.57 | 3.97 |
-| K = 12, first | 16.34 | 6.54 | 0.12 | 9.65 | 4 / 3.42 | 0 | 0 | 0.52 | 4.04 |
-| K = 12, later | 43.64 | 6.28 | 32.52 | 4.49 | 0 | 128 / 0.75 | 400 / 0.24 | 0.06 | 0.80 |
-
-Each K = 12 group also had one later writer roll: three syncs costing 2.38 ms, not visible in the median.
-Creation's four syncs varied: 10.54 ms in the K = 1 `strace -T` sample. K = 1 had 433 `pwrite64` calls; a
-traced later K = 12 writer had 328 `pwrite64` and 633 `pread64` calls in `strace -c`. `mix32` / hardware
-CRC32C / `memmove` accounted for 15 / 17 / 14% of publish user cycles at K = 1 and 14 / 24 / 13% (first) or
-17 / 23 / 17% (later) at K = 12. These include hashing and copying values before locking, and rechecking
-hits under the lock; `memmove` includes smaller metadata copies too.
-
-**Lookups.** Most small-store hits need just the home slot. In an isolated alternating test, copying one slot
-instead of four per probe step took 1.94 → 1.89 ms for small and 1.99 → 1.84 ms for edit lookups (120 of
-each at K = 1). Longer probe chains now need more calls. In the final build's profiles:
+**Lookups.** The smaller index also reduces the working set. The direct endpoint pairs took 2.38 → 1.89 ms
+for small-store hits and 2.27 → 1.84 ms for a first edit at K = 1. For context, profiles of the same read path
+on the **8 MiB** index follow. `getrusage` and monotonic timestamps bracketed each lookup window. Only
+`perf record -k mono -e cycles:u -c 61007` samples in those windows count, excluding workload generation and
+caller verification. Percentages are approximate shares of user cycles, not wall time.
 
 | workload | ms | copy | mix32 | CRC32C | minor faults | system ms |
 |---|---:|---:|---:|---:|---:|---:|

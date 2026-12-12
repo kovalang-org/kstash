@@ -83,9 +83,18 @@ pub fn log2_slots_for(entries: u64, budget: u64) u32 {
     return log2_at_least((e * 5 + 1) / 2, budget)
 }
 
-// The index size a new store starts with: the power of two ≥ ⌈2 × B / 1 KiB⌉ = ⌈B / 512⌉ slots, clamped.
+// Budget-based starting size and rebuild floor: power of two ≥ ⌈B / 512⌉ slots, clamped (§5).
 pub fn initial_log2_slots(budget: u64) u32 {
     return log2_at_least(budget / 512 + math::min(budget % 512, u64(1)), budget)
+}
+
+// Don't dirty a budget-sized index for a small first batch. Leave room for 2.5×
+// the batch, up to the budget-based size. Only creation gets this discount (§5).
+fn creation_log2_slots(entries: u64, budget: u64) u32 {
+    return math::min(
+        initial_log2_slots(budget),
+        math::max(u32(16), log2_slots_for(entries, budget)),
+    )
 }
 
 // The smallest power of two ≥ `slots`, clamped to [2^10, the budget's cap].

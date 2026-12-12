@@ -5,6 +5,7 @@
 
 import std
 import std::testing
+import std::time
 
 enum Call implements std::Equality, std::Hash {
     OpenRead,
@@ -432,12 +433,13 @@ fn (d: mut MemDisk)->list(_: std::Io) List<Name>!std::IoError {
     return out
 }
 
-fn (d: mut MemDisk)->lock_writer(_: std::Duration, _: std::Io) bool!std::IoError {
+fn (d: mut MemDisk)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError {
     let failed: ?std::IoError = d->enter(Call.Lock)
     if failed != null {
         return failed
     }
     if d.locked || d.other_locked {
+        try time::sleep(timeout, io)
         return false
     }
     d.locked = true

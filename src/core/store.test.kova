@@ -428,12 +428,44 @@ test "bad lengths are refused" (sim: testing::World) {
     )
 }
 
+test "a contended put can finish without the lock only if every key verifies" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 20, 100, io)
+    s->close_index(io)  // Another writer published after our last refresh.
+    s.disk.other_locked = true
+    s.opts.lock_timeout = 0s
+    let before: Stats = s.stats()
+    try put_range(mut s, 0, 20, 100, io)
+    testing::expect(s.stats().present == 20 && s.stats().bytes_written == before.bytes_written)
+    s->close_index(io)
+    testing::expect(put_range(mut s, 0, 21, 100, io).error == PutError.Busy)
+    testing::expect(s.stats().present == 40 && s.stats().written == 20)
+    testing::expect(hits(mut s, 0, 21, 100, io) == 20)
+
+    // Slot, length and key still match; only the value check rejects the first record.
+    s.disk->poke(Name.Segment{ gen: 1 }, 48, [test_key(0)[0] ^ 1])
+    s->close_index(io)
+    testing::expect(put_range(mut s, 0, 20, 100, io).error == PutError.Busy)
+    testing::expect(s.stats().present == 59 && s.stats().bytes_written == before.bytes_written)
+    s.disk.other_locked = false
+    try put_range(mut s, 0, 20, 100, io)
+    testing::expect(s.stats().written == 21 && hits(mut s, 0, 20, 100, io) == 20)
+}
+
 test "a put that can't take the lock in time is dropped as busy" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
     try put_one(mut s, 0, 10, io)
     s.disk.other_locked = true
+    s.opts.lock_timeout = 7ms
+    let locks: u64 = s.disk.count(Call.Lock)
+    let start: std::Instant = time::monotonic(io)
     testing::expect(put_one(mut s, 1, 10, io).error == PutError.Busy)
+    testing::expect(time::monotonic(io) - start == 7ms)
+    testing::expect(s.disk.count(Call.Lock) == locks + 3)  // 3 + 3 + 1 ms
     testing::expect(!hit(mut s, 1, 10, io))
     s.disk.other_locked = false
     try put_one(mut s, 1, 10, io)
@@ -443,10 +475,9 @@ test "a put that can't take the lock in time is dropped as busy" (sim: testing::
 // ---- the mutation log: I4, I7, I9, I10 ----
 
 // Checks a whole log: segments are only appended to (I4); a segment or index is removed, or replaced by a create,
-// only once a durable manifest no longer names it (I9); every manifest renamed into place is valid, synced, names a
-// synced index of the right size, and the directory entries of that index and of its active segment were synced
-// before the rename (I10). A test's change to the manifest (`Call.Outside`) forgets the durable one: the store may
-// be wiped after it.
+// only once a durable manifest no longer names it (I9); every manifest is valid and names a correctly sized index.
+// Except at creation both files and their directory entries must be synced before the rename (I10).
+// A test's change to the manifest (`Call.Outside`) forgets the durable one: the store may be wiped after it.
 fn (d: MemDisk).check_log() {
     var names = Map<String, usize>.new()
     var ends = Map<usize, u64>.new()
@@ -491,15 +522,19 @@ fn (d: MemDisk).check_log() {
                     if m == null {
                         panic("an invalid manifest was renamed into place")
                     }
-                    testing::expect(durable_nodes.contains(op.node))
                     let index_name: String = Name.Index{ id: m.index_id }.text()
                     let index: ?usize = names.get(index_name)
                     if index == null {
                         panic("a manifest names a missing index")
                     }
-                    testing::expect(durable_nodes.contains(index))
-                    testing::expect(!fresh.contains(index_name))
-                    testing::expect(!fresh.contains(Name.Segment{ gen: m.active }.text()))
+                    if pending == null {
+                        testing::expect(m.active == 1 && m.index_id == 1)
+                    } else {
+                        testing::expect(durable_nodes.contains(op.node))
+                        testing::expect(durable_nodes.contains(index))
+                        testing::expect(!fresh.contains(index_name))
+                        testing::expect(!fresh.contains(Name.Segment{ gen: m.active }.text()))
+                    }
                     testing::expect(sizes.get(index) == index_bytes(m.log2_slots))
                     pending = m
                 }
@@ -655,6 +690,39 @@ test "a roll sweeps orphans and leaves names that aren't kstash's (I11)" (sim: t
     testing::expect(s.disk.list_text() == want)
 }
 
+test "a starter index grows to the rebuild floor before the usual threshold" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(128 * SMALL_BUDGET, io)
+    try put_range(mut s, 0, 20000, 8, io)
+    testing::expect(s.m.log2_slots == 16 && s.stats().rebuilds == 0)
+    try put_range(mut s, 20000, 40000, 8, io)
+    testing::expect(s.m.log2_slots == 18 && s.stats().rebuilds == 1 && s.stats().rolls == 0)
+    testing::expect(hits(mut s, 0, 40000, 8, io) == 40000)
+    // Rebuild switched manifests before the first roll. Only the replacement needs a sync, once.
+    try put_range(mut s, 40000, 40002, MAX_VALUE, io)
+    testing::expect(s.stats().rolls == 1 && s.stats().rebuilds == 1)
+    testing::expect(s.disk.count_ops(Call.Sync, "index.1") == 0)
+    testing::expect(s.disk.count_ops(Call.Sync, "index.2") == 1)
+    s.disk.check_log()
+}
+
+test "starter occupancy must exceed half the sample" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(64 * SMALL_BUDGET, io)
+    testing::expect(try s.disk->lock_writer(0s, io))
+    try s->writer_refresh(0, io)
+    // Half of every page occupied. Seed zero samples page zero (fmix64(0) = 0).
+    let half = [2048]u8.filled(1)
+    for page in 0..<(s.m.slots() / 256) {
+        s.disk->poke(Name.Index{ id: 1 }, page * PAGE, half)
+    }
+    testing::expect(!(try s->rebuild_due(0, io)))
+    write_slot(mut s, 128, 128, 0)
+    testing::expect(try s->rebuild_due(0, io))
+    s->close_index_write(io)
+    s.disk->unlock_writer(io)
+}
+
 test "a rebuild grows the index when sampled occupancy passes 3/4" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
@@ -733,7 +801,7 @@ test "a rebuild reads twice to size one bounded table, from either source (I2)" 
     try put_range(mut s, 0, 600, 8, io)
     for scan in [_]bool([false, true]) {
         testing::expect(try s.disk->lock_writer(0s, io))
-        try s->writer_refresh(io)
+        try s->writer_refresh(0, io)
         let m: Manifest = s.m
         let reads: u64 = s.disk.count(Call.LockedReadAt)
         // One index chunk or one segment window, counted then re-read for insertion.
@@ -1766,18 +1834,19 @@ test "a sweep waits for a durable manifest: a failed sync after the rename remov
     s.disk.check_log()
 }
 
-test "every manifest renamed into place is valid and names synced files (I10)" (
-    sim: testing::World,
-) {
+test "creation defers syncs until the first roll (I10)" (sim: testing::World) {
     let io: std::Io = sim.io()
+    var creator: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut creator, 0, 50, 1000, io)
+    testing::expect(creator.disk.count(Call.Sync) == 0 && creator.disk.count(Call.SyncDir) == 0)
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
-    try put_range(mut s, 0, 100, 1000, io)
+    swap_disk(mut creator, mut s)
+    try put_range(mut s, 50, 100, 1000, io)
+    testing::expect(s.disk.count(Call.Sync) == 2 && s.disk.count(Call.SyncDir) == 2)
     s.disk->drop_file(Name.Index{ id: manifest_of(s).index_id })
     try put_range(mut s, 100, 200, 1000, io)
     let st: Stats = s.stats()
-    testing::expect(st.wipes == 1 && st.rebuilds >= 1 && st.rolls >= 2)
-    testing::expect(
-        s.disk.count_ops(Call.Rename, "manifest.tmp") == st.wipes + st.rebuilds + st.rolls,
-    )
+    testing::expect(st.wipes == 0 && st.rebuilds >= 1 && st.rolls >= 2)
+    testing::expect(s.disk.count_ops(Call.Rename, "manifest.tmp") == 1 + st.rebuilds + st.rolls)
     s.disk.check_log()
 }
