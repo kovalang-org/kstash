@@ -1,0 +1,5 @@
+// kstash: an embedded key-value store for derived-data caches shared by many short-lived processes.
+// The store itself is `kstash::core`; this root module carries the C API.
+
+// The on-disk format version this library reads and writes (`DESIGN.md` §3).
+pub const FORMAT_VERSION: u32 = 1

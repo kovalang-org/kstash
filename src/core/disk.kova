@@ -1,0 +1,92 @@
+import std
+
+// A store file, named by role, never by path: the disk owns the directory (`DESIGN.md` §2, §15).
+pub enum Name implements std::Equality {
+    Manifest,
+    ManifestTmp,
+    Index {
+        id: u64,
+    },
+    Segment {
+        gen: u64,
+    },
+}
+
+pub fn (n: Name).text() String {
+    match n {
+        Name.Manifest => return "manifest"
+        Name.ManifestTmp => return "manifest.tmp"
+        Name.Index => return "index.${n.id}"
+        Name.Segment => return "seg.${n.gen}"
+    }
+}
+
+// The name a directory entry spells, or null if it isn't one of kstash's (`write.lock` included: it is never listed).
+pub fn Name.parse(s: String) ?Name {
+    if s == "manifest" {
+        return Name.Manifest
+    }
+    if s == "manifest.tmp" {
+        return Name.ManifestTmp
+    }
+    if s.starts_with("index.") {
+        let id: ?u64 = decimal(s[6..])
+        if id != null {
+            return Name.Index{ id: id }
+        }
+        return null
+    }
+    if s.starts_with("seg.") {
+        let gen: ?u64 = decimal(s[4..])
+        if gen != null {
+            return Name.Segment{ gen: gen }
+        }
+    }
+    return null
+}
+
+// A u64 in kstash's spelling: digits only, no leading zero, no overflow.
+fn decimal(s: String) ?u64 {
+    if s.len() == 0 || s.len() > 20 || (s.len() > 1 && s[0] == '0') {
+        return null
+    }
+    for b in s.bytes() {
+        if b < '0' || b > '9' {
+            return null
+        }
+    }
+    return u64.parse(s)
+}
+
+// An open file of a disk; meaningful only to the disk that opened it.
+pub struct File implements std::Equality {
+    pub id: u32,
+}
+
+// Everything the core asks of storage. Every method takes `io` last; `OsDisk` ignores it for mapped reads.
+pub interface Disk {
+    // Opens for reading; null only if not found. `limit`: the largest end offset the core will read.
+    fn (d: mut Self)->open_read(name: Name, limit: u64, io: std::Io) ?File!std::IoError
+    // Fills `buf` from `off`, or returns false (past EOF after one refresh, past `limit`, an error). Copies.
+    fn (d: mut Self)->read_at(f: File, off: u64, buf: mut []u8, io: std::Io) bool
+    fn (d: mut Self)->size(f: File, io: std::Io) u64!std::IoError
+    // Opens for appending, creating it if missing.
+    fn (d: mut Self)->open_append(name: Name, io: std::Io) File!std::IoError
+    // Removes any file of that name, then creates it empty and exclusively.
+    fn (d: mut Self)->create(name: Name, io: std::Io) File!std::IoError
+    fn (d: mut Self)->write_at(f: File, off: u64, bytes: []u8, io: std::Io) !std::IoError
+    // Extends to `n` bytes (sparse); never shrinks.
+    fn (d: mut Self)->grow(f: File, n: u64, io: std::Io) !std::IoError
+    fn (d: mut Self)->sync(f: File, io: std::Io) !std::IoError
+    fn (d: mut Self)->sync_dir(io: std::Io) !std::IoError
+    fn (d: mut Self)->rename(from: Name, to: Name, io: std::Io) !std::IoError
+    // Removing a missing name is not an error.
+    fn (d: mut Self)->remove(name: Name, io: std::Io) !std::IoError
+    // kstash's names in the directory, in any order.
+    fn (d: mut Self)->list(io: std::Io) List<Name>!std::IoError
+    // The exclusive writer lock; false if not free within `timeout`.
+    fn (d: mut Self)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError
+    fn (d: mut Self)->unlock_writer(io: std::Io)
+    // Releases a file; only between calls of the core's API (`DESIGN.md` §12).
+    fn (d: mut Self)->close(f: File, io: std::Io)
+}

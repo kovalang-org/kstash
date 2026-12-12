@@ -1,0 +1,87 @@
+// Checksums and fingerprints (`DESIGN.md` §3, §8).
+
+import std::checksum
+
+const PRIME_A: u64 = 0x9e3779b97f4a7c15
+const PRIME_B: u64 = 0xc2b2ae3d27d4eb4f
+const PRIME_C: u64 = 0x165667b19e3779f9
+
+fn rotl(x: u64, r: u64) u64 {
+    return (x << r) | (x >> (64 - r))
+}
+
+fn lane(acc: u64, word: u64) u64 {
+    return rotl((acc ^ word) *% PRIME_A, 31)
+}
+
+// The little-endian word at `at`, zero-padded past the end of `bytes`.
+fn word_at(bytes: []u8, at: usize) u64 {
+    if at + 8 <= bytes.len() {
+        return u64.from_little_endian(bytes[at..<(at + 8)])
+    }
+    var w: u64 = 0
+    var shift: u64 = 0
+    for i in at..<bytes.len() {
+        w |= u64(bytes[i]) << shift
+        shift += 8
+    }
+    return w
+}
+
+// MurmurHash3's 64-bit finaliser.
+pub fn fmix64(k: u64) u64 {
+    var h: u64 = k
+    h ^= h >> 33
+    h *%= 0xff51afd7ed558ccd
+    h ^= h >> 33
+    h *%= 0xc4ceb9fe1a85ec53
+    h ^= h >> 33
+    return h
+}
+
+// A key's slot fingerprint: its four words chained through `fmix64`; never 0 (0 marks an empty slot).
+pub fn fingerprint(key: []u8) u64 {
+    var h: u64 = fmix64(word_at(key, 0))
+    h = fmix64(h ^ word_at(key, 8))
+    h = fmix64(h ^ word_at(key, 16))
+    h = fmix64(h ^ word_at(key, 24))
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+// `mix32` of `head ‖ rest`, `head` exactly 32 bytes (a key, or a manifest's first block).
+pub fn mix32(head: []u8, rest: []u8) u32 {
+    var a: u64 = lane(PRIME_A, word_at(head, 0))
+    var b: u64 = lane(PRIME_B, word_at(head, 8))
+    var c: u64 = lane(PRIME_A ^ PRIME_B, word_at(head, 16))
+    var d: u64 = lane(PRIME_C, word_at(head, 24))
+    let n: usize = rest.len()
+    var i: usize = 0
+    for i + 32 <= n {
+        let block: []u8 = rest[i..<(i + 32)]
+        a = lane(a, u64.from_little_endian(block[0..<8]))
+        b = lane(b, u64.from_little_endian(block[8..<16]))
+        c = lane(c, u64.from_little_endian(block[16..<24]))
+        d = lane(d, u64.from_little_endian(block[24..<32]))
+        i += 32
+    }
+    for i < n {
+        a = lane(a, word_at(rest, i))
+        i += 8
+    }
+    var h: u64 = rotl(a, 1) +% rotl(b, 7) +% rotl(c, 12) +% rotl(d, 18) +% u64(32 + n)
+    h = (h ^ (h >> 33)) *% PRIME_B
+    h = (h ^ (h >> 29)) *% PRIME_A
+    h ^= h >> 32
+    return u32.wrap(h)
+}
+
+// A record's `check` (or a manifest's): CRC32C low, `mix32` high.
+pub fn check64(head: []u8, rest: []u8) u64 {
+    var crc = checksum::Crc32c.new()
+    crc->update(head)
+    crc->update(rest)
+    return u64(crc.digest()) | (u64(mix32(head, rest)) << 32)
+}
