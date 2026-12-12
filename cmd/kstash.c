@@ -1,6 +1,9 @@
 // Inspect versions without opening a store: kstash_open would create the current version,
 // and kstash_stats counts operations on one handle, not files on disk.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #include "kstash.h"
 #include <dirent.h>
 #include <err.h>

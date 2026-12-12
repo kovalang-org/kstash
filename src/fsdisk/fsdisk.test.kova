@@ -90,13 +90,13 @@ test "read_at fills the buffer or returns false" (sim: testing::World) {
     testing::expect(try d->read_at(f, 2, mut buf, io))
     testing::expect(buf == "2345".bytes())
     testing::expect(try d->size(f, io) == 10)
+    // An empty read at the limit succeeds without touching the buffer.
+    testing::expect(try d->read_at(f, 8, mut buf[0..<0], io))
+    testing::expect(buf == "2345".bytes())
     // Past the limit, though the file holds the bytes.
     testing::expect(!try d->read_at(f, 6, mut buf, io))
     // An offset whose end wraps around.
     testing::expect(!try d->read_at(f, ~u64(0) - 1, mut buf, io))
-    // An empty read at the limit.
-    var none: [0]u8 = []
-    testing::expect(try d->read_at(f, 8, mut none, io))
     // Past EOF, below the limit.
     let g: ?core::File = try d->open_read(SEG, 100, io)
     if g == null {

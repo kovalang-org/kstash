@@ -718,17 +718,18 @@ hit with no shared state: right bytes or a miss.
 
 ### macOS verification
 
-On Apple silicon (APFS, 16 KiB pages):
+On Apple silicon (macOS 27.2, APFS, 16 KiB pages) with native Kova `e3cc604db`:
 
-- With the core at `7ab5d3f`, a temporary pure-Kova runner passed 150 core, `FsDisk` and simulation cases in
-  both development and release builds, excluding expected panics. A pure-Kova `FsDisk` driver passed all four
-  workloads in §16.5.
-- With the core at `f99dd7b`, a `Store<FsDisk>` trace confirmed no sync at creation and `F_FULLFSYNC` on the
-  files and directory specified in §11 at the first roll (with and without `sync_seal`) and index repair.
-- Separate C probes checked `c.h` mappings, non-regular files, `flock` and the crash harness's dyld hooks.
+- All 177 tests passed in both development and release, including `OsDisk` and expected panics.
+- The release build produced `kstash.h`, `libkstash.a` and `libkstash.dylib`. `bench/smoke.sh` passed with
+  each link mode reopening the other's store. `examples/test.sh` passed across C and Zig.
+- `tests/real_os.py` passed crash, corruption, race and fill (§16.5) through the C ABI and `OsDisk` at
+  `2b3b44b`: 5,051 runs, 662 kills and 96,246,884 verified hits, with no wrong reads, crashes or unexpected
+  failures.
+- `tests/tool.py` passed with the CLI built as in the README.
 
-Neither `OsDisk` nor the C ABI has been tested on macOS. Native `kova test` in both modes, the C library build,
-`bench/smoke.sh` and `tests/real_os.py` against that library remain unverified there.
+A separate `Store<FsDisk>` trace at `f99dd7b` confirmed no sync at creation and `F_FULLFSYNC` on the files
+and directory specified in §11 at the first roll (with and without `sync_seal`) and index repair.
 
 ## 18. Decisions not taken
 
