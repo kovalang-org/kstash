@@ -1,0 +1,505 @@
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+import kstash::core
+
+const SEG: core::Name = core::Name.Segment{ gen: 7 }
+
+// Whether a fresh handle on `path` takes the writer lock at once; the handle and its lock go at the return.
+fn fresh_handle_locks(path: String, io: std::Io) bool!std::IoError {
+    var d = try FsDisk.open(path, io)
+    return try d->lock_writer(0s, io)
+}
+
+fn write_file(path: String, text: String, io: std::Io) !std::IoError {
+    var w = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try w->write(text, io)
+}
+
+fn read_file(path: String, io: std::Io) String!std::IoError {
+    var r = try fs::FileReader.open(path, io)
+    return try r->read_all(1 << 20, io)
+}
+
+test "open creates the path and v1, and reopens it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = "${try fs::mkdtemp(io)}/a/store"
+    var d = try FsDisk.open(path, io)
+    let st: ?fs::Stat = try fs::stat("${path}/v1", io)
+    if st == null {
+        panic("v1 missing")
+    }
+    testing::expect(st.kind == fs::Kind.Dir)
+    let f: core::File = try d->create(core::Name.Manifest, io)
+    try d->write_at(f, 0, "m", io)
+    testing::expect(try read_file("${path}/v1/manifest", io) == "m")
+    var again = try FsDisk.open(path, io)
+    testing::expect(try again->list(io) == [core::Name.Manifest])
+}
+
+test "open fails where v1 can't be a directory" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    try write_file("${path}/v1", "", io)
+    testing::expect(FsDisk.open(path, io).error != null)
+}
+
+test "anything but a regular file at a name is missing, and create replaces it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    testing::expect(try d->open_read(SEG, 100, io) == null)
+    try fs::mkdir("${path}/v1/seg.7", io)
+    testing::expect(try d->open_read(SEG, 100, io) == null)
+    testing::expect(d->open_write(SEG, io).error == std::IoError.NotFound)
+    // A link is foreign, even to a regular file; a dangling one too.
+    try write_file("${path}/elsewhere", "x", io)
+    try fs::symlink("${path}/elsewhere", "${path}/v1/manifest", io)
+    try fs::symlink("${path}/nowhere", "${path}/v1/index.1", io)
+    testing::expect(try d->open_read(core::Name.Manifest, 100, io) == null)
+    testing::expect(try d->open_read(core::Name.Index{ id: 1 }, 100, io) == null)
+    testing::expect(d->open_write(core::Name.Manifest, io).error == std::IoError.NotFound)
+    testing::expect(d->open_write(core::Name.Index{ id: 1 }, io).error == std::IoError.NotFound)
+    testing::expect(d.files.len() == 0)
+    // The writer replaces each as it would garbage bytes; a link's target is left alone.
+    let names: [3]core::Name = [SEG, core::Name.Manifest, core::Name.Index{ id: 1 }]
+    for name in names {
+        let f: core::File = try d->create(name, io)
+        try d->write_at(f, 0, "new", io)
+        testing::expect(try read_file(d.path(name), io) == "new")
+        let st: ?fs::Stat = try fs::lstat(d.path(name), io)
+        testing::expect(st != null && st.kind == fs::Kind.File)
+    }
+    testing::expect(try read_file("${path}/elsewhere", io) == "x")
+}
+
+test "read_at fills the buffer or returns false" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try write_file("${path}/v1/seg.7", "0123456789", io)
+    let f: ?core::File = try d->open_read(SEG, 8, io)
+    if f == null {
+        panic("seg.7 not found")
+    }
+    var buf: [4]u8 = [0, 0, 0, 0]
+    testing::expect(try d->read_at(f, 2, mut buf, io))
+    testing::expect(buf == "2345".bytes())
+    testing::expect(try d->size(f, io) == 10)
+    // Past the limit, though the file holds the bytes.
+    testing::expect(!try d->read_at(f, 6, mut buf, io))
+    // An offset whose end wraps around.
+    testing::expect(!try d->read_at(f, ~u64(0) - 1, mut buf, io))
+    // An empty read at the limit.
+    var none: [0]u8 = []
+    testing::expect(try d->read_at(f, 8, mut none, io))
+    // Past EOF, below the limit.
+    let g: ?core::File = try d->open_read(SEG, 100, io)
+    if g == null {
+        panic("seg.7 not found")
+    }
+    testing::expect(!try d->read_at(g, 8, mut buf, io))
+    // Bytes appended after the open are read without reopening.
+    let a: core::File = try d->open_write(SEG, io)
+    try d->write_at(a, 10, "abcd", io)
+    testing::expect(try d->read_at(g, 8, mut buf, io))
+    testing::expect(buf == "89ab".bytes())
+    testing::expect(try d->size(g, io) == 14)
+    // A failed read is an error, not false: here the caller's io has stopped.
+    testing::expect(d->read_at(g, 0, mut buf, io.within(0s)).error == std::IoError.TimedOut)
+    // A closed file isn't open.
+    d->close(g, io)
+    testing::expect(d->read_at(g, 0, mut buf, io).error == std::IoError.NotOpen)
+    testing::expect(d->size(g, io).error == std::IoError.NotOpen)
+    // A file opened to write reads with no limit.
+    testing::expect(try d->read_at(a, 10, mut buf, io))
+    testing::expect(buf == "abcd".bytes())
+    // An end past what a signed file offset holds is past EOF, not an error.
+    testing::expect(!try d->read_at(a, u64(i64.MAX) - 2, mut buf, io))
+    testing::expect(!try d->read_at(a, 1 << 63, mut buf, io))
+}
+
+test "a read-only file takes no writes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try write_file("${path}/v1/seg.7", "x", io)
+    let f: ?core::File = try d->open_read(SEG, 100, io)
+    if f == null {
+        panic("seg.7 not found")
+    }
+    testing::expect(d->write_at(f, 0, "y", io).error == std::IoError.PermissionDenied)
+    testing::expect(d->grow(f, 10, io).error == std::IoError.PermissionDenied)
+    testing::expect(d->sync(f, io).error == std::IoError.PermissionDenied)
+    d->close(f, io)
+    testing::expect(d->write_at(f, 0, "y", io).error == std::IoError.NotOpen)
+    testing::expect(try read_file("${path}/v1/seg.7", io) == "x")
+}
+
+test "open_write opens an existing file and never creates one" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    testing::expect(d->open_write(core::Name.Index{ id: 3 }, io).error == std::IoError.NotFound)
+    testing::expect(try fs::stat("${path}/v1/index.3", io) == null)
+    let f: core::File = try d->create(core::Name.Index{ id: 3 }, io)
+    try d->write_at(f, 0, "abc", io)
+    try d->sync(f, io)
+    d->close(f, io)
+    let g: core::File = try d->open_write(core::Name.Index{ id: 3 }, io)
+    testing::expect(try d->size(g, io) == 3)
+    try d->write_at(g, 3, "de", io)
+    testing::expect(try read_file("${path}/v1/index.3", io) == "abcde")
+}
+
+test "create replaces a leftover with a fresh empty file" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try write_file("${path}/v1/manifest.tmp", "old bytes", io)
+    let old: ?core::File = try d->open_read(core::Name.ManifestTmp, 100, io)
+    if old == null {
+        panic("manifest.tmp not found")
+    }
+    let f: core::File = try d->create(core::Name.ManifestTmp, io)
+    testing::expect(f != old)
+    testing::expect(try d->size(f, io) == 0)
+    try d->write_at(f, 0, "new", io)
+    testing::expect(try read_file("${path}/v1/manifest.tmp", io) == "new")
+    // A reader of the removed file still sees its bytes, not the new file's.
+    var buf: [3]u8 = [0, 0, 0]
+    testing::expect(try d->read_at(old, 0, mut buf, io))
+    testing::expect(buf == "old".bytes())
+    testing::expect(try d->size(old, io) == 9)
+    // Creating a missing name works too.
+    let g: core::File = try d->create(SEG, io)
+    testing::expect(try d->size(g, io) == 0)
+}
+
+test "grow extends sparse and never shrinks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    let f: core::File = try d->create(core::Name.Index{ id: 0 }, io)
+    try d->write_at(f, 0, "ab", io)
+    try d->grow(f, 1 << 30, io)
+    testing::expect(try d->size(f, io) == (1 << 30))
+    var buf: [4]u8 = [1, 1, 1, 1]
+    testing::expect(try d->read_at(f, 0, mut buf, io))
+    testing::expect(buf == [u8('a'), u8('b'), 0, 0])
+    testing::expect(try d->read_at(f, (1 << 30) - 4, mut buf, io))
+    testing::expect(buf == [u8(0), 0, 0, 0])
+    try d->grow(f, 10, io)
+    testing::expect(try d->size(f, io) == (1 << 30))
+    try d->sync(f, io)
+}
+
+test "rename replaces, remove tolerates a missing name, sync_dir works" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try write_file("${path}/v1/manifest", "old", io)
+    let f: core::File = try d->create(core::Name.ManifestTmp, io)
+    try d->write_at(f, 0, "new", io)
+    try d->sync(f, io)
+    d->close(f, io)
+    try d->rename(core::Name.ManifestTmp, core::Name.Manifest, io)
+    try d->sync_dir(io)
+    testing::expect(try read_file("${path}/v1/manifest", io) == "new")
+    testing::expect(try fs::stat("${path}/v1/manifest.tmp", io) == null)
+    testing::expect(
+        d->rename(core::Name.ManifestTmp, core::Name.Manifest, io).error == std::IoError.NotFound,
+    )
+    try d->remove(core::Name.Manifest, io)
+    try d->remove(core::Name.Manifest, io)
+    testing::expect(try fs::stat("${path}/v1/manifest", io) == null)
+}
+
+test "list names kstash's files only" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    testing::expect(try d->list(io) == List<core::Name>.new())
+    testing::expect(try d->lock_writer(0s, io))
+    for name in [
+        "manifest",
+        "manifest.tmp",
+        "index.0",
+        "seg.18446744073709551615",
+        "seg.01",
+        "seg.-1",
+        "seg.18446744073709551616",
+        "index.",
+        "index.x",
+        "seg.1.tmp",
+        "manifest.old",
+        "notes",
+    ] {
+        try write_file("${path}/v1/${name}", "", io)
+    }
+    // A directory spelling a kstash name is foreign too.
+    try fs::mkdir("${path}/v1/seg.5", io)
+    try write_file("${path}/v1/seg.5/x", "", io)
+    let got: List<core::Name> = try d->list(io)
+    testing::expect(got.len() == 4)
+    for want in [
+        core::Name.Manifest,
+        core::Name.ManifestTmp,
+        core::Name.Index{ id: 0 },
+        core::Name.Segment{ gen: ~u64(0) },
+    ] {
+        testing::expect(got.contains(want))
+    }
+}
+
+test "the writer lock excludes another handle until released" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var a = try FsDisk.open(path, io)
+    var b = try FsDisk.open(path, io)
+    testing::expect(try a->lock_writer(0s, io))
+    testing::expect(try fs::stat("${path}/v1/write.lock", io) != null)
+    // Taking it again from the same handle doesn't wait on itself.
+    testing::expect(try a->lock_writer(0s, io))
+    testing::expect(!try b->lock_writer(0s, io))
+    testing::expect(!try b->lock_writer(5s, io))
+    a->unlock_writer(io)
+    testing::expect(try b->lock_writer(0s, io))
+    testing::expect(!try a->lock_writer(10ms, io))
+    testing::expect(!try fresh_handle_locks(path, io))
+    b->unlock_writer(io)
+    b->unlock_writer(io)
+    testing::expect(try fresh_handle_locks(path, io))
+    // Dropping the handle released it.
+    testing::expect(try a->lock_writer(0s, io))
+}
+
+test "a lock wait that outlives the caller's own deadline is an error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var a = try FsDisk.open(path, io)
+    var b = try FsDisk.open(path, io)
+    testing::expect(try a->lock_writer(0s, io))
+    testing::expect(b->lock_writer(10s, io.within(1s)).error == std::IoError.TimedOut)
+}
+
+// A simulated process: takes the writer lock of the store at `args[1]`, marks `args[1]/held`, then holds the lock
+// for `args[2]` milliseconds and exits.
+fn holder(args: []String, io: std::Io) u8!std::IoError {
+    var d = try FsDisk.open(args[1], io)
+    if !try d->lock_writer(1s, io) {
+        return 2
+    }
+    try write_file("${args[1]}/held", "", io)
+    let ms: ?i64 = i64.parse(args[2])
+    if ms == null {
+        return 3
+    }
+    try time::sleep(ms * 1ms, io)
+    return 0
+}
+
+fn start_holder(path: String, ms: String, io: std::Io) process::Child!std::IoError {
+    let cmd = process::Command.new("/bin/holder", [path, ms])
+    let child = try process::Child.open(
+        cmd,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    for try fs::stat("${path}/held", io) == null {
+        try time::sleep(1ms, io)
+    }
+    return child
+}
+
+test "the writer lock excludes another process and is freed when it is killed" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/holder", holder)
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    var child: process::Child = try start_holder(path, "3600000", io)
+    testing::expect(!try d->lock_writer(0s, io))
+    testing::expect(!try d->lock_writer(1s, io))
+    try child.signal(std::Signal.Kill, io)
+    testing::expect(try child->wait(io) == process::Exit.Killed{ signal: std::Signal.Kill })
+    testing::expect(try d->lock_writer(0s, io))
+}
+
+test "a lock wait ends when the holding process exits" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/holder", holder)
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    var child: process::Child = try start_holder(path, "2000", io)
+    let start: std::Instant = time::monotonic(io)
+    testing::expect(try d->lock_writer(1min, io))
+    testing::expect(time::monotonic(io) - start >= 1s)
+    testing::expect(try child->wait(io) == process::Exit.Exited{ code: 0 })
+}
+
+test "a process waits for a lock this one holds" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/holder", holder)
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    testing::expect(try d->lock_writer(0s, io))
+    let start: std::Instant = time::monotonic(io)
+    let cmd = process::Command.new("/bin/holder", [path, "0"])
+    var child = try process::Child.open(
+        cmd,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    // The child gives up after its 1 s wait, not before.
+    testing::expect(try child->wait(io) == process::Exit.Exited{ code: 2 })
+    testing::expect(time::monotonic(io) - start >= 1s)
+}
+
+test "close releases a file and its id" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    var ids = List<core::File>.new()
+    for i in 0..<100 {
+        let f: core::File = try d->create(core::Name.Segment{ gen: u64(i) }, io)
+        testing::expect(!ids.contains(f))
+        ids->push(f)
+    }
+    for f in ids {
+        d->close(f, io)
+        d->close(f, io)
+    }
+    testing::expect(d.files.len() == 0)
+    let f: core::File = try d->open_write(SEG, io)
+    try d->write_at(f, 0, "x", io)
+}
+
+test "a directory with entries at a name is missing, and create fails on it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try fs::mkdir("${path}/v1/seg.7", io)
+    try write_file("${path}/v1/seg.7/x", "", io)
+    testing::expect(try d->open_read(SEG, 100, io) == null)
+    testing::expect(d->open_write(SEG, io).error == std::IoError.NotFound)
+    testing::expect(d->create(SEG, io).error == std::IoError.NotEmpty)
+    testing::expect(d.files.len() == 0)
+}
+
+test "read_at past EOF of a file opened to write is false" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    let f: core::File = try d->create(SEG, io)
+    try d->write_at(f, 0, "abc", io)
+    var buf: [4]u8 = [0, 0, 0, 0]
+    testing::expect(!try d->read_at(f, 0, mut buf, io))
+    testing::expect(!try d->read_at(f, 3, mut buf, io))
+    var one: [1]u8 = [0]
+    testing::expect(try d->read_at(f, 2, mut one, io))
+    testing::expect(one == "c".bytes())
+}
+
+// The first check that fails on the real OS in the store at `path`, or null. Checks are returned rather than
+// `expect`ed: a failed `expect` panics, a panic drops nothing, and the caller must still remove `path`.
+fn real_os_failure(path: String, io: std::Io) ?String!std::IoError {
+    var a = try FsDisk.open(path, io)
+    var b = try FsDisk.open(path, io)
+    if !try a->lock_writer(0s, io) {
+        return "a free lock wasn't taken"
+    }
+    if try b->lock_writer(0s, io) {
+        return "a held lock was taken by another handle"
+    }
+    let f: core::File = try a->create(SEG, io)
+    try a->write_at(f, 0, "abcd", io)
+    try a->grow(f, 4096, io)
+    try a->sync(f, io)
+    try a->sync_dir(io)
+    let g: ?core::File = try b->open_read(SEG, 4096, io)
+    if g == null {
+        return "seg.7 not found"
+    }
+    var buf: [4]u8 = [0, 0, 0, 0]
+    if !try b->read_at(g, 0, mut buf, io) || buf != "abcd".bytes() {
+        return "seg.7 didn't read back"
+    }
+    if try b->read_at(g, 4094, mut buf, io) {
+        return "a read past EOF filled the buffer"
+    }
+    // pread takes a signed offset: past it is EINVAL, which read_at must not pass up.
+    if try a->read_at(f, 1 << 63, mut buf, io) || try b->read_at(g, 1 << 63, mut buf, io) {
+        return "a read at 2^63 filled the buffer"
+    }
+    if try b->list(io) != [SEG] {
+        return "list isn't [seg.7]"
+    }
+    a->unlock_writer(io)
+    if !try b->lock_writer(0s, io) {
+        return "a released lock wasn't taken"
+    }
+    return null
+}
+
+test "on the real OS: create, write, read, list, lock" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    let failure: ?String!std::IoError = real_os_failure(path, io)
+    try fs::remove_tree(path, io)
+    if failure.error != null {
+        panic("I/O error: ${failure.error}")
+    }
+    testing::expect(failure == null)
+}
+
+// The first check that fails with FIFOs at `manifest` and `seg.7` of the store at `path`, or null. The simulated
+// disk has no FIFOs, so this runs on the real OS; `mkfifo` makes them.
+fn fifo_failure(path: String, io: std::Io) ?String!std::IoError {
+    var d = try FsDisk.open(path, io)
+    let made: process::Output = try (
+        process::Command
+        .new("mkfifo", ["${path}/v1/manifest", "${path}/v1/seg.7"])
+        .run(process::Stdin.Empty, io)
+    )
+    if made.exit != process::Exit.Exited{ code: 0 } {
+        return "mkfifo failed: ${made.exit}"
+    }
+    // Opening a FIFO to read would wait for a writer forever: these return at once, as for a missing file.
+    if try d->open_read(core::Name.Manifest, 64, io) != null {
+        return "open_read of a FIFO isn't null"
+    }
+    if d->open_write(SEG, io).error != std::IoError.NotFound {
+        return "open_write of a FIFO isn't NotFound"
+    }
+    if try d->list(io) != List<core::Name>.new() {
+        return "list names a FIFO"
+    }
+    // A writer replaces a FIFO like any leftover.
+    let f: core::File = try d->create(SEG, io)
+    try d->write_at(f, 0, "x", io)
+    if try d->open_read(SEG, 64, io) == null {
+        return "seg.7 not found after create"
+    }
+    return null
+}
+
+test "on the real OS: a FIFO at a store name is missing, not a hang" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    let failure: ?String!std::IoError = fifo_failure(path, io)
+    try fs::remove_tree(path, io)
+    if failure.error != null {
+        panic("I/O error: ${failure.error}")
+    }
+    if failure != null {
+        panic("failed: ${failure}")
+    }
+}

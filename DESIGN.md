@@ -25,9 +25,10 @@ update of a value; hash keys → no key comparison beyond equality).
 
 ## 2. Files
 
-The caller names a directory `<path>`; format v1 lives in `<path>/v1/`, created at open (one level). A later
-format uses `v2/` beside it: two library versions sharing `<path>` (an old and a new compiler) each keep their own
-store and budget instead of wiping each other's. Removing an unused version's directory is the user's (or the
+The caller names a directory `<path>`; format v1 lives in `<path>/v1/`, created at open with any missing parents
+(callers pass paths like `$XDG_CACHE_HOME/<tool>/…` that often don't exist yet). A later format uses `v2/` beside
+it: two library versions sharing `<path>` (an old and a new compiler) each keep their own store and budget instead
+of wiping each other's. Removing an unused version's directory is the user's (or the
 `kstash` tool's) call. kstash only ever creates, renames or removes these names inside `v1/`:
 
 | name | what | written | lifetime |
@@ -264,8 +265,8 @@ pending promotions, and stats, all scoped to one epoch (I14). Readers take no lo
 
 ### 10.1 Open
 
-1. The disk creates `<path>/v1/` if missing (its constructor). Opening writes nothing else and never needs write
-   access.
+1. The disk creates `<path>/v1/` and any missing parents (its constructor). Opening writes nothing else and never
+   needs write access.
 2. Read `manifest`; valid → open `index.<index_id>`, use it only if its size is exactly right (a writer may have
    replaced it between the two reads: retry the pair up to 3 times). Otherwise the view is empty: every get misses
    until a writer creates the store. Prototype: 30–70 µs.
@@ -477,7 +478,7 @@ void kstash_close(Kstash *s); /* s may be NULL */
 
 ```
 kova.toml             name = "kstash"
-c.h                   mmap, munmap, open/fstat/close for mapping, fsync of a directory fd
+c.h                   mmap, munmap, open/fstat/close for mapping
 src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
 src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
                       rebuild, wipe; no C, no OS calls
@@ -501,15 +502,15 @@ test disk can tell what each write is.
 
 | method | contract |
 |---|---|
-| `open_read(name, limit) ?File!IoError` | null only if not found; `limit`: the largest end offset the core will read (a segment's reservation, an index's size) |
-| `read_at(f, off, buf: mut []u8) bool!IoError` | fills `buf` whole; false past EOF (it refreshes the EOF once first) or past `limit` (I13); an error only when I/O fails; copies, never a view |
+| `open_read(name, limit) ?File!IoError` | null if not found or not a regular file (a directory, link, FIFO: foreign content, as in `list`), found before any open (`lstat`), so a FIFO there doesn't block it (one swapped in between the check and the open still blocks: std has no non-blocking open); `limit`: the largest end offset the core will read (a segment's reservation, an index's size) |
+| `read_at(f, off, buf: mut []u8) bool!IoError` | any open `File`; fills `buf` whole; false past EOF (a mapped file refreshes its EOF once first) or, for a file from `open_read`, past `limit` (I13); an error when I/O fails or `f` isn't open (`NotOpen`). `OsDisk`'s mapped reads never return an error: a media error there is `SIGBUS` (§1). Copies, never a view |
 | `size(f) u64!IoError` | current size |
-| `open_write(name) File!IoError` | an existing file, for `write_at`; `NotFound` if missing, never creates |
-| `create(name) File!IoError` | removes a leftover, creates fresh (exclusive), for `write_at` |
+| `open_write(name) File!IoError` | an existing regular file, for `write_at` and `read_at` (no `limit`; `pread`, never mapped); `NotFound` if missing or not a regular file (so the writer replaces it with `create`), never creates |
+| `create(name) File!IoError` | removes a leftover (a file, link, FIFO or empty directory; a directory with entries is `NotEmpty`), creates fresh (exclusive), then as `open_write` |
 | `write_at(f, off, bytes) !IoError` | positional: writes at `off` whatever the size, never appends; may be cut short by a kill or power loss |
 | `grow(f, n) !IoError` | sparse extension; never shrinks (I4) |
-| `sync(f) !IoError`, `sync_dir() !IoError` | durability points (§11) |
-| `rename(from, to)`, `remove(name)`, `list() List<Name>`, each `!IoError` | atomic rename; removing a missing name is fine; `list` returns kstash's names only |
+| `sync(f) !IoError`, `sync_dir() !IoError` | durability points (§11); `sync_dir` is `fs::sync_dir` of `<path>/v1/` (no C) |
+| `rename(from, to)`, `remove(name)`, `list() List<Name>`, each `!IoError` | atomic rename; removing a missing name is fine; `list` returns kstash's names of regular files only (a directory, link or other entry is ignored like a foreign name) |
 | `lock_writer(timeout) bool!IoError`, `unlock_writer()` | exclusive writer lock on `write.lock`, created if missing |
 | `close(f)` | releases the file (`OsDisk` unmaps); safe at any time since reads copy; the core closes a file once it left its view (§12) |
 
@@ -581,8 +582,9 @@ hit with no shared state: right bytes or a miss.
 - C exports (14): `io` in an `export fn` (C passes none; Kova code passes its own). Until then everything below
   the exports is built and tested; the exports wait.
 - `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
-- `fs::sync_dir`; until then `OsDisk` syncs a directory through `c.h`, and `FsDisk` records the call only
-  (`PowerLossDisk` gives it its meaning in simulation).
+- `fs::sync_dir`: the pinned Kova has it. Both disks call it, so a directory sync needs no `c.h`; in a simulated
+  world it only checks the path (a change there is on the disk once made), and `PowerLossDisk` gives it its
+  meaning in simulation.
 
 ## 18. Decisions not taken
 

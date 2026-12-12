@@ -1,0 +1,229 @@
+// FsDisk: the disk interface over `std::fs` (`DESIGN.md` §2, §15). It holds no store logic: one call of the
+// interface is one or two calls of std, so it runs unchanged on the OS and in a simulated world.
+
+import std
+import std::fs
+import kstash::core
+
+// The store directory of a caller's `<path>`, format v1 (`DESIGN.md` §2).
+pub struct FsDisk implements core::Disk {
+    dir: String,
+    files: Map<u32, Open>,
+    next_id: u32,
+    writer_lock: ?fs::Lock,
+}
+
+// A file this disk opened: read-only (`open_read`, bounded by the core's limit), or read-write.
+enum Open {
+    Read {
+        file: fs::FileReader,
+        limit: u64,
+    },
+    Write {
+        file: fs::RandomAccessFile,
+    },
+}
+
+// Opens the store at `<path>`, creating `<path>/v1/` and any missing directory above it.
+pub fn FsDisk.open(path: String, io: std::Io) FsDisk!std::IoError {
+    let dir: String = "${path}/v1"
+    try fs::mkdir(dir, io)
+    return FsDisk{ dir: own dir, files: Map<u32, Open>.new(), next_id: 0, writer_lock: null }
+}
+
+// The path of `name`'s file in the store's `v1/` directory.
+pub fn (d: FsDisk).path(name: core::Name) String {
+    return "${d.dir}/${name.text()}"
+}
+
+fn (d: mut FsDisk)->add(open: own Open) core::File {
+    for d.files.contains(d.next_id) {
+        d.next_id = d.next_id +% 1
+    }
+    let id: u32 = d.next_id
+    d.next_id = d.next_id +% 1
+    d.files->put(id, own open)
+    return core::File{ id: id }
+}
+
+// Whether `p` names a regular file itself (`lstat`): false if missing or anything else (a directory, link, FIFO,
+// socket, device). kstash makes only regular files, so anything else at its names is foreign content, as in `list`:
+// it reads as missing, and the writer replaces it as it would garbage bytes (`DESIGN.md` D13).
+fn regular(p: String, io: std::Io) bool!std::IoError {
+    let st: ?fs::Stat = try fs::lstat(p, io)
+    return st != null && st.kind == fs::Kind.File
+}
+
+pub fn (d: mut FsDisk)->open_read(
+    name: core::Name,
+    limit: u64,
+    io: std::Io,
+) ?core::File!std::IoError {
+    let path: String = d.path(name)
+    // Checked before the open: opening a FIFO to read waits for a writer, forever if none comes, even past the io's
+    // deadline, and std has no non-blocking open. A FIFO swapped in between the check and the open still blocks.
+    if !try regular(path, io) {
+        return null
+    }
+    let file: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if file.error == std::IoError.NotFound {
+        return null
+    }
+    if file.error != null {
+        return file.error
+    }
+    return d->add(Open.Read{ file: own file, limit: limit })
+}
+
+pub fn (d: mut FsDisk)->read_at(
+    f: core::File,
+    off: u64,
+    buf: mut []u8,
+    io: std::Io,
+) bool!std::IoError {
+    let open: ?Open = d.files.get(f.id)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    // A wrapped end, or one past what `pread`'s signed offset can address (EINVAL there), is past EOF.
+    let end: u64 = off +% u64(buf.len())
+    if end < off || end > u64(i64.MAX) {
+        return false
+    }
+    let failed: ?std::IoError
+    match open {
+        Open.Read => {
+            if end > open.limit {
+                return false
+            }
+            failed = open.file.read_exact_at(off, mut buf, io).error
+        }
+        Open.Write => failed = open.file.read_exact_at(off, mut buf, io).error
+    }
+    // Past EOF: a short read, false. Any other error is I/O failing.
+    if failed == std::IoError.UnexpectedEof {
+        return false
+    }
+    if failed != null {
+        return failed
+    }
+    return true
+}
+
+pub fn (d: mut FsDisk)->size(f: core::File, io: std::Io) u64!std::IoError {
+    let open: ?Open = d.files.get(f.id)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    match open {
+        Open.Read => return (try open.file.stat(io)).size
+        Open.Write => return (try open.file.stat(io)).size
+    }
+}
+
+pub fn (d: mut FsDisk)->open_write(name: core::Name, io: std::Io) core::File!std::IoError {
+    let path: String = d.path(name)
+    // `RandomAccessFile.open` fails at once on a FIFO, but follows a link and fails on a directory: the `lstat`
+    // makes every non-regular file read as missing, so the writer replaces it.
+    if !try regular(path, io) {
+        return std::IoError.NotFound
+    }
+    let file = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    return d->add(Open.Write{ file: own file })
+}
+
+pub fn (d: mut FsDisk)->create(name: core::Name, io: std::Io) core::File!std::IoError {
+    let path: String = d.path(name)
+    // Remove, exclusive create, reopen by path: three steps, safe only because every caller holds the writer lock
+    // (I5), so no other writer can put a file at `path` between them. std has no exclusive create for a
+    // `RandomAccessFile`, hence the `FileWriter` and the reopen. A reader between the steps finds nothing (a miss)
+    // or an empty file; a crash between them leaves at most an empty file, which the next `create` removes.
+    try fs::remove(path, io)
+    try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    let file = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    return d->add(Open.Write{ file: own file })
+}
+
+// The writable file behind `f`: `NotOpen` if `f` isn't open, `PermissionDenied` if it was opened to read.
+fn (d: mut FsDisk)->writable(f: core::File) mut fs::RandomAccessFile!std::IoError in d {
+    let open: ?mut Open = mut d.files->get(f.id)
+    if open == null {
+        return std::IoError.NotOpen
+    }
+    match open {
+        Open.Read => return std::IoError.PermissionDenied
+        Open.Write => return open.file
+    }
+}
+
+pub fn (d: mut FsDisk)->write_at(f: core::File, off: u64, bytes: []u8, io: std::Io) !std::IoError {
+    try (try d->writable(f))->write_at(off, bytes, io)
+}
+
+pub fn (d: mut FsDisk)->grow(f: core::File, n: u64, io: std::Io) !std::IoError {
+    let file: mut fs::RandomAccessFile = mut try d->writable(f)
+    if (try file.stat(io)).size < n {
+        try file->set_size(n, io)
+    }
+}
+
+pub fn (d: mut FsDisk)->sync(f: core::File, io: std::Io) !std::IoError {
+    try (try d->writable(f)).sync(io)
+}
+
+pub fn (d: mut FsDisk)->sync_dir(io: std::Io) !std::IoError {
+    try fs::sync_dir(d.dir, io)
+}
+
+pub fn (d: mut FsDisk)->rename(from: core::Name, to: core::Name, io: std::Io) !std::IoError {
+    try fs::rename(d.path(from), d.path(to), io)
+}
+
+pub fn (d: mut FsDisk)->remove(name: core::Name, io: std::Io) !std::IoError {
+    try fs::remove(d.path(name), io)
+}
+
+pub fn (d: mut FsDisk)->list(io: std::Io) List<core::Name>!std::IoError {
+    let entries: ?List<fs::DirEntry> = try fs::readdir(d.dir, io)
+    if entries == null {
+        return std::IoError.NotFound
+    }
+    var names = List<core::Name>.new()
+    // Regular files only: a directory or link spelling `seg.<g>` is foreign, like any other name.
+    for e in entries {
+        if e.kind != fs::Kind.File {
+            continue
+        }
+        let name: ?core::Name = core::Name.parse(e.name)
+        if name != null {
+            names->push(name)
+        }
+    }
+    return names
+}
+
+// Takes `write.lock` (created if missing); false if another handle holds it past `timeout`. Holding it already is
+// true at once: a second `flock` from this handle would wait on itself.
+pub fn (d: mut FsDisk)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError {
+    if d.writer_lock != null {
+        return true
+    }
+    let held: fs::Lock!std::IoError = fs::Lock.open("${d.dir}/write.lock", io.within(timeout))
+    // If the caller's own deadline expires just after `timeout` did, `io.timed_out()` holds: TimedOut, not false.
+    if held.error == std::IoError.TimedOut && !io.timed_out() {
+        return false
+    }
+    if held.error != null {
+        return held.error
+    }
+    d.writer_lock = own held
+    return true
+}
+
+pub fn (d: mut FsDisk)->unlock_writer(_: std::Io) {
+    d.writer_lock = null
+}
+
+pub fn (d: mut FsDisk)->close(f: core::File, _: std::Io) {
+    d.files->remove(f.id)
+}
