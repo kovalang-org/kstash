@@ -44,6 +44,8 @@ const FOREIGN: [_]String = [
     "seg.+1",
     "seg.-1",
     "seg.-0",
+    "seg.-00",
+    "index.-0",
     "index.+0",
     "seg.0x10",
     "seg.1e3",

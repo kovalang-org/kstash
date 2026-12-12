@@ -90,21 +90,23 @@ probe that starts at `nslots − 1` run its full bound without wrapping. Usable 
 | 12 | 4 | `log2(nslots)` | 10–24 |
 | 16 | 8 | `epoch`: random, set when the store is created | any |
 | 24 | 8 | `oldest`: oldest live gen | ≥ 1 |
-| 32 | 8 | `active`: gen being appended to | `oldest ≤ active < oldest + 2¹⁴` |
-| 40 | 8 | `index_id` | ≥ 1 |
+| 32 | 8 | `active`: gen being appended to | `oldest ≤ active < oldest + 2¹⁴`, `active < 2⁶³` |
+| 40 | 8 | `index_id` | 1 to 2⁶³ − 1 |
 | 48 | 8 | budget `B` | 1 MiB–64 GiB |
 | 56 | 8 | `check` of bytes 0–55, as a record's | equal |
 
 Anything else, or a file that isn't exactly 64 bytes, is no manifest (§10.6). The segment size `S` is derived from
-`B` (§7), not stored: one source for it.
+`B` (§7), not stored: one source for it. Why gens and ids below 2⁶³: a writer's `active + 1` and `index_id + 1`
+stay representable without a check at each use; a store never gets there (one roll per µs: ~290,000 years).
 
 ## 4. Generations
 
 Segments are numbered by a 64-bit gen, from 1 per epoch. The live window is `[oldest, active]`, fewer than 2¹⁴
 gens: a roll advances `oldest` to keep it so (10.4), whatever the segments' sizes (empty segments, segments shrunk
 by power loss). A slot stores 16 bits; it resolves to `g = oldest + ((gen16 − oldest) mod 2¹⁶)`, live only if
-`g ≤ active`. A slot whose gen left the window is *dead*: inserts reuse it, readers skip it, and a reader never
-opens a segment outside its window (which is what makes remembering a missing segment safe).
+`g ≤ active` (computed as `d = (gen16 − oldest) mod 2¹⁶`, dead if `d > active − oldest`: no sum that can wrap). A
+slot whose gen left the window is *dead*: inserts reuse it, readers skip it, and a reader never opens a segment
+outside its window (which is what makes remembering a missing segment safe).
 
 Wraparound needs no handling: after 2¹⁶ gens a dead slot may resolve into the window again and point at an
 unrelated record; that record fails `len`, key or `check` (I1), so it reads as a miss. Prototype: 18.7k gens in
@@ -118,7 +120,7 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
 - **Insert**: the first slot in the probe that is empty or dead and not taken by this batch. None within 128 →
   the insert is dropped (`dropped`). Slots are never emptied (only a rebuild clears them), so a reader stopping at
   an empty slot misses no live entry.
-- **Size**: `nslots` = the power of two ≥ 2.5 × live entries (at creation: 2 × `B` / 1 KiB), clamped to
+- **Size**: `nslots` = the power of two ≥ 2.5 × live entries (at creation: ⌈2 × `B` / 1 KiB⌉), clamped to
   [`2¹⁰`, `cap`], `cap` = the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. Why small at
   creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it 37% slower
   (*prototype*); it grows by rebuild. Why capped: the index counts in the budget (I8) and a rebuild holds the whole
@@ -162,8 +164,8 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
 | value | ≤ 1,048,575 B | 20-bit `len` in a slot; bigger outputs belong in files |
 | budget `B` | 1 MiB–64 GiB, default 256 MiB | above, the index cap (§5) limits entries, not disk |
 | segment `S` | `clamp(pow2 ≤ B / 32, 64 KiB, 64 MiB)`, not an option | eviction granularity ~3% of `B` |
-| segment reservation | `S` + 1 MiB + 48 B, rounded to the page size | a segment ends at most one record past `S` |
-| index | ≤ min(`B` / 8, 256 MiB) | §5 |
+| segment reservation | `S` + 1 MiB + 48 B; `OsDisk` rounds it up to the page size when it maps | a segment ends at most one record past `S` |
+| index | slots: 16 × `nslots` ≤ min(`B` / 8, 256 MiB), + 2 KiB of tail slots | §5 |
 | processes, handles | any; one writer at a time | |
 
 A writer whose options give another `B` than the manifest's writes the new `B` at its next roll. `S` follows: a
@@ -195,22 +197,23 @@ h = (h ^ h >> 33) * P2;  h = (h ^ h >> 29) * P1;  h = h ^ h >> 32
 mix32 = low 32 bits of h        (all arithmetic mod 2⁶⁴)
 ```
 
+A full block is 32 bytes of `m` itself, the key being the first: the zero-padded last word never completes one and
+is always a remaining word (`n` = 40: one block, then one word; `n` = 60: one block, then words of 8, 8, 8 and 4
+bytes).
+
 Four independent lanes so the multiplies overlap; the rotate carries high bits back down, so a flipped bit spreads
 both ways (a multiply alone only carries upward, and two flips of bit 63 would cancel).
 
-Cost, budget ≤ 0.3 ms per 5 MB (5,000 hits per build). Measured in Kova `--release`, 5,000 × 1 KiB:
+Cost, budget ≤ 0.3 ms per 5 MB (5,000 hits per build). Measured with the pinned Kova, `--release`, 5,000 × 1 KiB:
 
 | | per 5 MB |
 |---|---|
-| `mix32`, words built from bytes by hand | 1.05 ms |
-| `mix32`, words read with `u64.from_little_endian` | 2.7 ms |
-| std `checksum::crc32c` (table-driven today) | 3.9 ms |
-| CRC32C, SSE4.2 instruction from C (*prototype*) | ~0.3 ms |
+| `mix32`, words read with `u64.from_little_endian` | 0.34–0.37 ms |
+| std `checksum::Crc32c` (hardware CRC32C) | 0.21–0.23 ms |
 
-`mix32` is over budget today: each 8-byte word costs 8 bounds-checked byte loads; Kova is optimising this case
-(one load per word: ~0.2 ms, as the same loop in Zig). The bench gate (§16.6) measures what ships. Kova's
-`std::checksum` is getting a hardware CRC32C; until the pinned Kova has it, the OS layer's `c.h` supplies it.
-Verification order puts both last: `len` and key compares reject almost every non-hit first.
+`mix32` is slightly over budget: each word's load is still bounds-checked; Kova is folding checks at constant
+indices (~0.2 ms, as the same loop in Zig). The bench gate (§16.6) measures what ships. Both run in std, so `c.h`
+needs no CRC. Verification order puts both last: `len` and key compares reject almost every non-hit first.
 
 Assumption: values are not crafted to contain record images. A segment scan (recovery rebuild, §5) that resyncs
 inside a value could index such an image; the threat model above excludes it.
@@ -295,8 +298,8 @@ Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put 
 
 3. Refresh: re-read the manifest. Not found, or content invalid → create (10.6). A read error → the put fails
    (`KSTASH_ERR_IO`); never a wipe on an error. Index not found or wrong size → rebuild from segments (§5); a read
-   error → the put fails. Open `seg.<active>` for append (create if missing); `end` = its size rounded up to 8
-   (skips a torn tail).
+   error → the put fails. Open `seg.<active>` with `open_write` (not found → `create` it); `end` = its size rounded
+   up to 8 (skips a torn tail).
 4. Recheck each key with a get against the fresh view; drop those present; compact the buffer.
 5. Append in chunks: if `end ≥ S`, roll (10.4); a chunk is the records that start below `S`; stamp `gen`; one write
    per chunk at `end`.
@@ -474,7 +477,7 @@ void kstash_close(Kstash *s); /* s may be NULL */
 
 ```
 kova.toml             name = "kstash"
-c.h                   mmap, munmap, open/fstat/close for mapping, fsync of a directory fd; CRC32C until std has it
+c.h                   mmap, munmap, open/fstat/close for mapping, fsync of a directory fd
 src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
 src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
                       rebuild, wipe; no C, no OS calls
@@ -498,17 +501,21 @@ test disk can tell what each write is.
 
 | method | contract |
 |---|---|
-| `open_read(name) ?File!IoError` | null only if not found |
-| `read_at(f, off, buf: mut []u8) bool` | fills `buf` whole or returns false; past the known EOF it refreshes the EOF once; never past the reservation (I13); copies, never a view |
+| `open_read(name, limit) ?File!IoError` | null only if not found; `limit`: the largest end offset the core will read (a segment's reservation, an index's size) |
+| `read_at(f, off, buf: mut []u8) bool!IoError` | fills `buf` whole; false past EOF (it refreshes the EOF once first) or past `limit` (I13); an error only when I/O fails; copies, never a view |
 | `size(f) u64!IoError` | current size |
-| `open_append(name) File!IoError` | writable; creates if missing |
-| `create(name) File!IoError` | removes a leftover, creates fresh (exclusive) |
-| `write_at(f, off, bytes) !IoError` | may be cut short by a kill or power loss |
+| `open_write(name) File!IoError` | an existing file, for `write_at`; `NotFound` if missing, never creates |
+| `create(name) File!IoError` | removes a leftover, creates fresh (exclusive), for `write_at` |
+| `write_at(f, off, bytes) !IoError` | positional: writes at `off` whatever the size, never appends; may be cut short by a kill or power loss |
 | `grow(f, n) !IoError` | sparse extension; never shrinks (I4) |
 | `sync(f) !IoError`, `sync_dir() !IoError` | durability points (§11) |
-| `rename(from, to)`, `remove(name)`, `list() List<Name>` | atomic rename; removing a missing name is fine; `list` returns kstash's names only |
-| `lock(timeout) bool!IoError`, `unlock()` | exclusive writer lock on `write.lock`, created if missing |
-| `close(f)` | between calls only (§12); `OsDisk` unmaps |
+| `rename(from, to)`, `remove(name)`, `list() List<Name>`, each `!IoError` | atomic rename; removing a missing name is fine; `list` returns kstash's names only |
+| `lock_writer(timeout) bool!IoError`, `unlock_writer()` | exclusive writer lock on `write.lock`, created if missing |
+| `close(f)` | releases the file (`OsDisk` unmaps); safe at any time since reads copy; the core closes a file once it left its view (§12) |
+
+`read_at`'s false and its error are both a miss to a reader; a writer fails the put on an error (§10.3 step 3,
+rebuild) and never wipes on one, so a failing disk can't turn into a lost store. The core never constructs a `File`:
+it passes back what the disk returned.
 
 `read_at` copies because the value is copied into the caller's buffer anyway: on `OsDisk` it is a copy out of the
 mapping, the same copy a view would need later; on `FsDisk` a `pread`. No view of a mapping exists outside
@@ -573,8 +580,6 @@ hit with no shared state: right bytes or a miss.
   directory calls landed; the pinned Kova has the first.
 - C exports (14): `io` in an `export fn` (C passes none; Kova code passes its own). Until then everything below
   the exports is built and tested; the exports wait.
-- Hardware CRC32C in `std::checksum`; until then `c.h`, and `FsDisk` tests use std's software CRC32C (slow, same
-  values).
 - `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
 - `fs::sync_dir`; until then `OsDisk` syncs a directory through `c.h`, and `FsDisk` records the call only
   (`PowerLossDisk` gives it its meaning in simulation).

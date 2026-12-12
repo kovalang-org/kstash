@@ -6,8 +6,9 @@ const PRIME_A: u64 = 0x9e3779b97f4a7c15
 const PRIME_B: u64 = 0xc2b2ae3d27d4eb4f
 const PRIME_C: u64 = 0x165667b19e3779f9
 
+// `r` in 0..<64; the masked right shift keeps r = 0 from shifting by 64.
 fn rotl(x: u64, r: u64) u64 {
-    return (x << r) | (x >> (64 - r))
+    return (x << r) | (x >> ((64 - r) & 63))
 }
 
 fn lane(acc: u64, word: u64) u64 {
@@ -39,8 +40,12 @@ pub fn fmix64(k: u64) u64 {
     return h
 }
 
-// A key's slot fingerprint: its four words chained through `fmix64`; never 0 (0 marks an empty slot).
+// A key's slot fingerprint: its four words chained through `fmix64`; never 0 (0 marks an empty slot). `key` is 32
+// bytes: the caller's, checked at the API (another length is a bug here, not bad disk bytes).
 pub fn fingerprint(key: []u8) u64 {
+    if key.len() != 32 {
+        panic("fingerprint: key of ${key.len()} bytes")
+    }
     var h: u64 = fmix64(word_at(key, 0))
     h = fmix64(h ^ word_at(key, 8))
     h = fmix64(h ^ word_at(key, 16))
@@ -51,8 +56,11 @@ pub fn fingerprint(key: []u8) u64 {
     return h
 }
 
-// `mix32` of `head ‖ rest`, `head` exactly 32 bytes (a key, or a manifest's first block).
+// `mix32` of `head ‖ rest`, `head` exactly 32 bytes (a key, or a manifest's first block): a caller's bug otherwise.
 pub fn mix32(head: []u8, rest: []u8) u32 {
+    if head.len() != 32 {
+        panic("mix32: head of ${head.len()} bytes")
+    }
     var a: u64 = lane(PRIME_A, word_at(head, 0))
     var b: u64 = lane(PRIME_B, word_at(head, 8))
     var c: u64 = lane(PRIME_A ^ PRIME_B, word_at(head, 16))

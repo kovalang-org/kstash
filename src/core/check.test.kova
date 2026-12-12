@@ -154,3 +154,35 @@ test "mix32 counts length: trailing zero bytes change it" {
     longer->push(0)
     testing::expect(mix32(m[..<32], m[32..]) != mix32(longer[..<32], longer[32..]))
 }
+
+// §8: bit 63 flipped in two consecutive words of lane a (bytes 7, 39 and 71 of m end the head's first word and
+// the first words of the rest's two blocks). Without the rotate, a multiply by the odd P1 carries the first flip
+// to bit 63 only, where the second cancels it.
+test "mix32 sees two flips of bit 63 in one lane" {
+    let pairs: [_][2]usize = [[7, 39], [39, 71]]
+    var m: List<u8> = pattern(32 + 100, 11)
+    let base: u32 = mix32(m[..<32], m[32..])
+    for p in pairs {
+        m[p[0]] ^= 0x80
+        m[p[1]] ^= 0x80
+        testing::expect(mix32(m[..<32], m[32..]) != base)
+        m[p[0]] ^= 0x80
+        m[p[1]] ^= 0x80
+    }
+}
+
+test "rotl by 0 is the identity, and by 63 is a rotate right by 1" {
+    let x: u64 = 0x8000000000000001
+    testing::expect(rotl(x, 0) == x)
+    testing::expect(rotl(x, 1) == 0x0000000000000003)
+    testing::expect(rotl(x, 63) == 0xc000000000000000)
+}
+
+// Keys and manifest heads are 32 bytes by construction; another length is a caller's bug, never hashed silently.
+test "fingerprint panics on a key that isn't 32 bytes" panics "fingerprint" {
+    fingerprint([31]u8.filled(0))
+}
+
+test "mix32 panics on a head that isn't 32 bytes" panics "mix32" {
+    mix32([33]u8.filled(0), [0]u8.filled(0))
+}

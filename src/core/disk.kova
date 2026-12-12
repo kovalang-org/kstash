@@ -45,9 +45,10 @@ pub fn Name.parse(s: String) ?Name {
     return null
 }
 
-// A u64 in kstash's spelling: digits only, no leading zero, no overflow.
+// A u64 in kstash's spelling: digits only, no leading zero, no overflow (`u64.parse` catches that). The digit loop
+// stays: `u64.parse` also takes "-0" and "-00" for 0.
 fn decimal(s: String) ?u64 {
-    if s.len() == 0 || s.len() > 20 || (s.len() > 1 && s[0] == '0') {
+    if s.len() == 0 || (s.len() > 1 && s[0] == '0') {
         return null
     }
     for b in s.bytes() {
@@ -58,22 +59,28 @@ fn decimal(s: String) ?u64 {
     return u64.parse(s)
 }
 
-// An open file of a disk; meaningful only to the disk that opened it.
+// An open file of a disk; meaningful only to the disk that opened it. Disks number their own files; the core
+// never constructs a `File`, it only passes back what a disk returned.
 pub struct File implements std::Equality {
     pub id: u32,
 }
 
-// Everything the core asks of storage. Every method takes `io` last; `OsDisk` ignores it for mapped reads.
+// Everything the core asks of storage (`DESIGN.md` §15). Every method takes `io` last; `OsDisk` ignores it for
+// mapped reads.
 pub interface Disk {
-    // Opens for reading; null only if not found. `limit`: the largest end offset the core will read.
+    // Opens for reading; null only if not found. `limit`: the largest end offset the core will read (a segment's
+    // reservation, an index's size).
     fn (d: mut Self)->open_read(name: Name, limit: u64, io: std::Io) ?File!std::IoError
-    // Fills `buf` from `off`, or returns false (past EOF after one refresh, past `limit`, an error). Copies.
-    fn (d: mut Self)->read_at(f: File, off: u64, buf: mut []u8, io: std::Io) bool
+    // Fills `buf` whole from `off` (a copy, never a view). False: past EOF after one refresh of it, or past `limit`.
+    // An error: the I/O failed. Readers take both as a miss; a writer fails its put on an error, never wipes.
+    fn (d: mut Self)->read_at(f: File, off: u64, buf: mut []u8, io: std::Io) bool!std::IoError
     fn (d: mut Self)->size(f: File, io: std::Io) u64!std::IoError
-    // Opens for appending, creating it if missing.
-    fn (d: mut Self)->open_append(name: Name, io: std::Io) File!std::IoError
-    // Removes any file of that name, then creates it empty and exclusively.
+    // Opens an existing file for `write_at`; `NotFound` if missing (never creates: that is `create`).
+    fn (d: mut Self)->open_write(name: Name, io: std::Io) File!std::IoError
+    // Removes any file of that name, then creates it empty and exclusively, open for `write_at`.
     fn (d: mut Self)->create(name: Name, io: std::Io) File!std::IoError
+    // Writes `bytes` at `off` exactly, whatever the file's size (positional: never appends). May be cut short by
+    // a kill or power loss.
     fn (d: mut Self)->write_at(f: File, off: u64, bytes: []u8, io: std::Io) !std::IoError
     // Extends to `n` bytes (sparse); never shrinks.
     fn (d: mut Self)->grow(f: File, n: u64, io: std::Io) !std::IoError
@@ -87,6 +94,7 @@ pub interface Disk {
     // The exclusive writer lock; false if not free within `timeout`.
     fn (d: mut Self)->lock_writer(timeout: std::Duration, io: std::Io) bool!std::IoError
     fn (d: mut Self)->unlock_writer(io: std::Io)
-    // Releases a file; only between calls of the core's API (`DESIGN.md` §12).
+    // Releases a file (`OsDisk` unmaps it). Safe at any time, since reads copy and no view of a file outlives a
+    // call; the core closes a file once it left its view (`DESIGN.md` §12).
     fn (d: mut Self)->close(f: File, io: std::Io)
 }

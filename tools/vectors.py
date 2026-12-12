@@ -6,7 +6,8 @@ code, so the hard-coded vectors in src/core/*.test.kova are an independent check
 
     python3 tools/vectors.py
 
-Inputs are built by `pattern(n, seed)`, which the Kova tests reproduce byte for byte.
+Inputs are built by `pattern(n, seed)`, which the Kova tests reproduce byte for byte. After any change here or to
+the spec it follows, regenerate and diff the Kova tables against this output.
 """
 
 import struct
@@ -123,8 +124,8 @@ def max_log2_slots(budget):
 
 
 def initial_log2_slots(budget):
-    """§5: at creation, the power of two >= 2 * B / 1 KiB, clamped to [2^10, cap]."""
-    need = 2 * budget // 1024
+    """§5: at creation, the power of two >= ceil(2 * B / 1 KiB), clamped to [2^10, cap]."""
+    need = -(-2 * budget // 1024)
     k = (need - 1).bit_length() if need > 1 else 0
     return min(max(k, 10), max_log2_slots(budget))
 
@@ -158,7 +159,9 @@ def selftest():
 MIX_RESTS = [0, 1, 7, 8, 9, 24, 31, 32, 33, 40, 63, 64, 65, 100, 423, 4096, 1048575]
 
 BUDGETS = sorted({b for k in range(20, 37) for b in ((1 << k) - 1, 1 << k, (1 << k) + 1, 3 << (k - 1))
-                  if (1 << 20) <= b <= (64 << 30)} | {(1 << 20) + 1024, 1025 << 10, 1027 << 10})
+                  if (1 << 20) <= b <= (64 << 30)} | {(1 << 20) + 1024, 1025 << 10, 1027 << 10}
+                 # one KiB past a power of two: where rounding 2 * B / 1 KiB through 2.5x entries loses a power of two
+                 | {(4 << 20) + 1024, (64 << 20) + 1024, (1 << 30) + 1024})
 
 LOG2_FOR = [(0, 1 << 20), (1, 1 << 20), (409, 1 << 20), (410, 1 << 20), (819, 1 << 20), (820, 1 << 20),
             (1000, 1 << 20), (3276, 1 << 30), (3277, 1 << 30), (3278, 1 << 30), (6710886, 2 << 30),
