@@ -15,11 +15,15 @@ contain valid cache records that a recovery scan could mistake for entries ([ver
 
 ## Build
 
-On Linux (glibc 2.34 or later), use a Kova compiler with C exports (tested with `e3cc604db`) and a C compiler.
-Set `KOVA` to the compiler executable, or link `.kova` to its installation directory.
+[Verified platforms](DESIGN.md#platform-verification): Linux x86-64 (4 KiB pages), Linux arm64 (4 and
+16 KiB pages) and macOS arm64 (16 KiB pages).
+
+Build natively with a Kova compiler that supports C exports (tested with `e3cc604db`) and a C compiler.
+Linux needs glibc 2.34 or later. On macOS, install Apple's command-line tools.
+Set `KOVA` to the compiler executable (e.g. `export KOVA="$(command -v kova)"` if it's on `PATH`),
+or link `.kova` to its installation directory.
 
 ```sh
-export KOVA="$(command -v kova)"
 tools/kova build --release
 k=kova-out/release
 cc -std=c11 -O2 -I"$k" cmd/kstash.c -o "$k/kstash"
@@ -28,9 +32,9 @@ cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
 "$k/example" ./cache    # same two keys, now warm
 ```
 
-The build writes `kstash.h`, `libkstash.a` and `libkstash.so` under `kova-out/release/`. Use the matching header;
-link the archive with `-lm` or link the shared library. See the [C example](examples/c/main.c) and
-[Zig binding](examples/zig/kstash.zig).
+The build writes `kstash.h`, `libkstash.a` and a shared library (`libkstash.so` on Linux, `libkstash.dylib`
+on macOS) under `kova-out/release/`. Use the matching header; link the archive with `-lm` or link the shared
+library. See the [C example](examples/c/main.c) and [Zig binding](examples/zig/kstash.zig).
 
 ## C API
 
@@ -108,9 +112,10 @@ don't rename directories during removal.
 
 ## Measurements and tests
 
-See the [benchmark table and verdict](bench/README.md#results) for fresh-process lookup and publish times,
-whole edit-build store cost, bytes written and disk usage against SQLite, LMDB and libmdbx. The harness uses a
-warm page cache and excludes compilation. The [write-up](docs/writeup.md) explains the design and failure tests.
+The [Linux x86-64 benchmarks](bench/README.md#results) compare kstash with SQLite, LMDB and libmdbx on
+fresh-process lookup and publish times, whole edit-build store cost, bytes written and disk usage. The harness
+uses a warm page cache and excludes compilation. The [write-up](docs/writeup.md) explains the design and
+failure tests.
 
 ```sh
 # After the build above
@@ -119,7 +124,7 @@ tools/kova test --release
 bench/smoke.sh            # static and shared C libraries
 examples/test.sh          # C and Zig 0.17, including cross-language reads
 tests/tool.py             # Python 3
-tests/real_os.py          # Linux crash, corruption, race and fill suites
+tests/real_os.py          # crash, corruption, race and fill suites
 ```
 
 [Apache-2.0](LICENSE)

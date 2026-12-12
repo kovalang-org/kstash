@@ -683,7 +683,7 @@ hit with no shared state: right bytes or a miss.
      each. Also cut power after a wipe reuses the old names: the old root, no valid root and the new root all
      occur. After each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
    - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
-5. **Real OS** (`tests/real_os.py`; macOS coverage in §17): crash loop (random `kill -9` beside edit builds
+5. **Real OS** (`tests/real_os.py`; platform coverage in §17): crash loop (random `kill -9` beside edit builds
    and verifying readers; replay identical puts and kill after each successful create, lock, mutation and sync,
    checking the libc call prefix with `tests/kill.c`: linker `--wrap` on Linux, a dyld interposing test dylib on
    macOS, no library hook); corruption (the modes of 2, FIFOs, sockets, links, directories); races (3 writers,
@@ -716,20 +716,28 @@ hit with no shared state: right bytes or a miss.
   world it only checks the path (a change there is on the disk once made), and `PowerLossDisk` gives it its
   meaning in simulation.
 
-### macOS verification
+### Platform verification
 
-On Apple silicon (macOS 27.2, APFS, 16 KiB pages) with native Kova `e3cc604db`:
+With native Kova `e3cc604db`, each configuration below passed all 177 tests in development and release,
+including `OsDisk` and expected panics. The release build produced the header and both libraries (§14).
+`bench/smoke.sh` passed with each link mode reopening the other's store. The C and Zig examples
+(`examples/test.sh`) and CLI tests (`tests/tool.py`) also passed.
 
-- All 177 tests passed in both development and release, including `OsDisk` and expected panics.
-- The release build produced `kstash.h`, `libkstash.a` and `libkstash.dylib`. `bench/smoke.sh` passed with
-  each link mode reopening the other's store. `examples/test.sh` passed across C and Zig.
-- `tests/real_os.py` passed crash, corruption, race and fill (§16.5) through the C ABI and `OsDisk` at
-  `2b3b44b`: 5,051 runs, 662 kills and 96,246,884 verified hits, with no wrong reads, crashes or unexpected
-  failures.
-- `tests/tool.py` passed with the CLI built as in the README.
+`tests/real_os.py` ran crash, corruption, race and fill (§16.5) through the C ABI and `OsDisk`. Each row
+had zero wrong reads, crashes or unexpected failures.
 
-A separate `Store<FsDisk>` trace at `f99dd7b` confirmed no sync at creation and `F_FULLFSYNC` on the files
-and directory specified in §11 at the first roll (with and without `sync_seal`) and index repair.
+| Platform | File system | Page size | Library revision | Runs | Kills | Verified hits |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| Linux x86-64 | btrfs | 4 KiB | `cf0b3f5` | 7,662 | 616 | 100,375,309 |
+| Linux arm64 (VM) | btrfs | 4 KiB | `cf0b3f5` | 12,579 | 575 | 134,694,303 |
+| Linux arm64 (VM) | btrfs | 16 KiB | `cf0b3f5` | 13,659 | 575 | 144,558,460 |
+| macOS 27.2 arm64 | APFS | 16 KiB | `2b3b44b` | 5,051 | 662 | 96,246,884 |
+
+On macOS, a separate `Store<FsDisk>` trace at `f99dd7b` confirmed no sync at creation and `F_FULLFSYNC` on
+the files and directory specified in §11 at the first roll (with and without `sync_seal`) and index repair.
+
+The benchmarks (§16.6) ran only on Linux x86-64. The real-disk power-loss replay (§16.7), also for Linux
+x86-64, is pending.
 
 ## 18. Decisions not taken
 
