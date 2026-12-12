@@ -1,10 +1,8 @@
 // The OS calls std lacks: read-only shared mappings of the index and segments (`src/osdisk`). Each wrapper returns
-// `-errno` on failure, so no call reads `errno` (a macro) separately. `memcpy` (`string.h`) is the one call that
-// isn't the OS's: std can't copy from a pointer into a slice without allocating.
+// `-errno` on failure, so no call reads `errno` (a macro) separately.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>

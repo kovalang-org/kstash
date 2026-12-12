@@ -72,7 +72,7 @@ fn (m: mut Mapping)->size() u64!std::IoError {
 // (a failed refresh included). An empty read within the reservation is true, past the EOF too, as `FsDisk`'s
 // (`pread` of nothing succeeds anywhere). Never an error: a page that can't be read raises `SIGBUS` (`DESIGN.md` §1).
 //
-// `never_blocks`: `memcpy` from the mapping may fault pages in from disk, a bounded wait like any memory access.
+// `never_blocks`: copying from the mapping may fault pages in from disk, a bounded wait like any memory access.
 #c(never_blocks)
 fn (m: mut Mapping)->read_at(off: u64, buf: mut []u8) bool {
     let n: u64 = u64(buf.len())
@@ -89,7 +89,7 @@ fn (m: mut Mapping)->read_at(off: u64, buf: mut []u8) bool {
     if m.base == null {
         return false
     }
-    c::memcpy(mut buf, ptr::add(m.base, usize(off)), usize(n))
+    ptr::copy(mut buf[0..<usize(n)], ptr::add(m.base, usize(off)))
     return true
 }
 

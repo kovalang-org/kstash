@@ -171,11 +171,9 @@ test "mix32 sees two flips of bit 63 in one lane" {
     }
 }
 
-test "rotl by 0 is the identity, and by 63 is a rotate right by 1" {
-    let x: u64 = 0x8000000000000001
-    testing::expect(rotl(x, 0) == x)
-    testing::expect(rotl(x, 1) == 0x0000000000000003)
-    testing::expect(rotl(x, 63) == 0xc000000000000000)
+test "mix32 lane rotates bit 63 down to bit 30" {
+    // Multiplying the top bit alone by the odd PRIME_A leaves it in place.
+    testing::expect(lane(0, 0x8000000000000000) == 0x40000000)
 }
 
 // Keys and manifest heads are 32 bytes by construction; another length is a caller's bug, never hashed silently.

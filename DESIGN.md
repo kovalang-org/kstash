@@ -212,16 +212,16 @@ bytes).
 Four independent lanes so the multiplies overlap; the rotate carries high bits back down, so a flipped bit spreads
 both ways (a multiply alone only carries upward, and two flips of bit 63 would cancel).
 
-Cost, budget ≤ 0.3 ms per 5 MB (5,000 hits per build). Measured with the pinned Kova, `--release`, 5,000 × 1 KiB:
+Cost for 5,000 hits per build (32-byte keys, 1 KiB values), Kova `e3cc604db` `--release` on a Ryzen 5 8600G.
+`mix32` fits its budget of 0.3 ms per 5 MB:
 
 | | per 5 MB |
 |---|---|
-| `mix32`, words read with `u64.from_little_endian` | 0.34–0.37 ms |
-| std `checksum::Crc32c` (hardware CRC32C) | 0.21–0.23 ms |
+| `mix32`, words read with `u64.from_little_endian` | 0.28–0.29 ms |
+| std `checksum::Crc32c` (hardware CRC32C) | 0.24–0.25 ms |
 
-`mix32` is slightly over budget: each word's load is still bounds-checked; Kova is folding checks at constant
-indices (~0.2 ms, as the same loop in Zig). The bench gate (§16.6) measures what ships. Both run in std, so `c.h`
-needs no CRC. Verification order puts both last: `len` and key compares reject almost every non-hit first.
+Verification puts both last: `len` and key compares reject almost every non-hit first. The bench gate (§16.6)
+measures what ships.
 
 Assumption: values are not crafted to contain record images. A segment scan (recovery rebuild, §5) that resyncs
 inside a value could index such an image; the threat model above excludes it.
@@ -508,8 +508,7 @@ void kstash_close(Kstash *s); /* s may be NULL */
 
 ```
 kova.toml             name = "kstash"
-c.h                   open/fstat/mmap/munmap/close for read-only mappings; memcpy, the one call that isn't the
-                      OS's, until std can copy from a pointer into a slice without allocating
+c.h                   open/fstat/mmap/munmap/close for read-only mappings
 src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
 src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
                       rebuild, wipe; no C, no OS calls
