@@ -223,11 +223,28 @@ backend order).
 All kstash cold builds missed all 5,000 keys. Median time awaiting the lock, including rechecks, was
 3.12 · 3.64 ms at K = 4 and 12.01 · 11.64 ms at K = 12. **The slowest K = 12 cold publish spent 658 of
 666 ms waiting** (run 2; in the earlier session, 73 of 82 ms). Four cold builds and seven first edits
-waited over 600 ms each. A different cold publish took 659 ms with only 16 ms waiting, consistent with
-one slow writer holding up the others. The gate doesn't time individual syncs. Waits and p95 are
-diagnostics, not part of the median bar.
+waited over 600 ms each. A different cold publish took 659 ms with only 16 ms waiting. That split is
+consistent with a slow first segment roll (below), but the gate didn't time individual syncs. We didn't
+reproduce the 658 ms wait or establish its cause. Waits and p95 are diagnostics, not part of the median bar.
 
 ### Where the time went
+
+**K = 12 lock tail.** At the default budget the eighth cold writer rolls the segment. The first appends
+5,509,264 bytes; each later one adds 432,424 (400 private keys). Seven fit in 8 MiB, eight don't. A stall
+then can block four more cold writers and the seven earlier writers' first edits. Creation does no syncs.
+With no intervening rebuild, the first roll syncs `index.1` under the writer lock to make its size durable
+before renaming the new manifest (`DESIGN.md` §9 I10, §§10.3–10.4, §§10.6–10.7).
+
+Separate from the gate: 500 fresh stores, K = 12, each worktree running a cold build then one edit in
+fresh processes. We timed `flock` and `fsync` alongside `kstash_stats`. Per cold publish, median / p99 / max:
+12.24 / 33.23 / 52.63 ms waiting, 1.80 / 7.16 / 13.67 ms holding the lock, 10 / 29 / 35 lock attempts.
+Every store rolled once; none rebuilt.
+
+A separate trace showed the same split: four cold builds and seven first edits waited behind the eighth
+cold writer. It held the lock for 76.43 ms, 72.66 ms in `fsync(index.1)` alone. The process that waited
+longest made 90 attempts; other writers held the lock for 100.96 of its 102.37 ms wait. Queueing instead
+of polling can't shorten a writer's sync. A 102 ms btrfs transaction commit coincided with the trace;
+the next host check also detected unrelated tests.
 
 **Cold publish.** Separate from the gate: alternate two release executables on fresh stores, reversing order
 on each pair. 30 pairs at K = 1, 12 at K = 4, 10 at K = 12. Each worktree runs as a fresh process. Median ms
