@@ -35,11 +35,12 @@ redirections (`tools/kova doc 'fs::RandomAccessFile->write_at'`).
 - Bytes read from disk are untrusted. The core never panics on them: lengths, offsets and generations are checked
   before use, arithmetic on them wraps (`+%`) or is checked, and anything that doesn't verify is a miss. A panic
   aborts the host process (a C caller can't catch it), and the host is often a compiler.
-- Real I/O lives only in the OS layer (`c.h` + its module): `open`, `pread`/`pwrite`, `mmap`, `flock`, `rename`,
-  `unlink`, `fsync`. It holds no logic. Everything else uses the disk interface, so the simulated tests
-  (`testing::World`) cover it. C is for OS calls and CPU intrinsics only; no vendored C libraries.
+- Real I/O lives only in the disk modules: `fsdisk` (`std::fs`) and `osdisk` (`fsdisk` plus `mmap` reads through
+  `c.h`). They hold no logic. Everything else uses the disk interface, so the simulated tests (`testing::World`)
+  cover it. C is for OS calls std lacks and CPU intrinsics only; no vendored C libraries.
 - The C API is batch-first and copies values into caller buffers. It never returns pointers into a mapping.
-- A mapped file is never truncated, and a mapping is never unmapped while the store that made it is open.
+- A mapped file is never truncated. No view of a mapping leaves the disk module; a mapping is unmapped only between
+  calls, after its file left the handle's view.
 - Every change to the format or to an invariant updates `DESIGN.md` in the same commit.
 - Tests state their oracle: after any sequence of puts, kills and damage, a `get` returns exactly the bytes that were
   put for that key, or a miss.

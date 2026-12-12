@@ -1,0 +1,599 @@
+# kstash design
+
+Format v1. This file is the spec: code, tests and this text change together. Every decision carries its why;
+numbers marked *prototype* come from a Zig implementation of this design, measured before the Kova one existed
+(Linux, NVMe, btrfs, 12 cores, warm page cache, fresh process per build).
+
+## 1. Contract
+
+- **Keys** are 32 bytes, the hash of everything the value is derived from. A key names one value forever: a put
+  for a key already present is dropped (first value wins). kstash relies on this: any record that verifies under
+  a key is a right answer for it (I1).
+- **Values** are 0 to 1,048,575 bytes, immutable. Larger ones are refused, counted in `too_large`.
+- **get**: the exact bytes put for the key, or a miss. Never other bytes, whatever happened to the files.
+- **put**: best effort. A put may be lost (crash, power loss, lock timeout, full disk, probe bound); a later get
+  misses.
+- **Budget** `B` bounds the disk: segments + index + manifest ≤ `B` + one record (I8).
+- No deletes, overwrites, ordering, ranges or transactions; no daemon; any number of processes and handles.
+- **Limit of the contract**: reads go through `mmap`, so a mapped page that can't be read (a media error) or a
+  store file truncated by something other than kstash raises `SIGBUS` in the host. kstash never shrinks a file
+  (I4); the rest is outside its reach short of reading with `pread`, which costs 6× (§15).
+
+Why so narrow: derived-data caches (compiler outputs, shaders, bytecode) need exactly this, and each removed
+feature removes a class of states to get right (no delete → no tombstone protocol; immutable values → no torn
+update of a value; hash keys → no key comparison beyond equality).
+
+## 2. Files
+
+The caller names a directory `<path>`; format v1 lives in `<path>/v1/`, created at open (one level). A later
+format uses `v2/` beside it: two library versions sharing `<path>` (an old and a new compiler) each keep their own
+store and budget instead of wiping each other's. Removing an unused version's directory is the user's (or the
+`kstash` tool's) call. kstash only ever creates, renames or removes these names inside `v1/`:
+
+| name | what | written | lifetime |
+|---|---|---|---|
+| `write.lock` | writer lock (`flock`, exclusive) | never (empty) | forever |
+| `manifest` | the store's root: window, index, budget | replaced by rename of `manifest.tmp` | until replaced |
+| `manifest.tmp` | next manifest | created fresh, synced, renamed | |
+| `index.<id>` | the hash index: slots only | created fresh by a rebuild; then slot runs by `pwrite` under the lock | until a manifest names `index.<id+1>` |
+| `seg.<gen>` | append-only records | created fresh by a roll; appended under the lock | until `gen < oldest` (eviction) |
+
+`<id>`, `<gen>`: decimal u64, no leading zeros; other spellings (overflow, sign, leading zero) aren't kstash's and
+are left alone. Nothing is ever truncated or rewritten in place except runs of index slots; a name is removed and
+created fresh (exclusive) before a new file takes it. Why: a mapped file that shrinks raises `SIGBUS` in every
+process mapping it; with this rule nothing that can be mapped ever shrinks.
+
+## 3. Formats
+
+All integers little-endian. Offsets in bytes.
+
+### Record (in a segment, at an 8-aligned offset)
+
+| off | size | field |
+|---|---|---|
+| 0 | 4 | `len`: value length, ≤ 2²⁰ − 1 |
+| 4 | 4 | `gen`: low 32 bits of the segment's gen |
+| 8 | 8 | `check` = `crc32c(key ‖ value)` \| `mix32(key ‖ value)` << 32 (§8) |
+| 16 | 32 | key |
+| 48 | `len` | value |
+| 48 + `len` | 0–7 | zero padding to a multiple of 8 |
+
+`gen` is outside `check`, so a batch is checksummed before the lock and stamped with its gen under it. A get opens
+the segment by the resolved gen, so `gen` can't catch aliasing (§4); it is a cheap filter for the segment scan of a
+rebuild, which meets records of other gens only in damaged files.
+
+### Slot (16 bytes, in the index)
+
+| bits | field |
+|---|---|
+| word 0, 64 | `fp`: fingerprint; 0 = empty |
+| word 1, 63–48 | `gen16`: low 16 bits of the record's gen |
+| word 1, 47–20 | `off8`: record offset / 8 (28 bits: offsets < 2 GiB) |
+| word 1, 19–0 | `len`: value length |
+
+`fp`: `h = fmix64(w0); h = fmix64(h ^ w1); h = fmix64(h ^ w2); h = fmix64(h ^ w3)` over the key's four
+little-endian words (`fmix64`: MurmurHash3's finaliser), 0 mapped to 1. Why chained, not the first word: keys
+are meant to be hashes, but a caller's structured keys must not cluster the table; chaining (not a XOR of the
+words) keeps permuted or repeated words apart. `home = fp & (nslots − 1)`.
+
+### Index file
+
+`(nslots + 128) × 16` bytes of slots, no header; `nslots` a power of two, 2¹⁰ to 2²⁴. The 128 tail slots let a
+probe that starts at `nslots − 1` run its full bound without wrapping. Usable only if its size is exactly that.
+
+### Manifest (64 bytes)
+
+| off | size | field | valid when |
+|---|---|---|---|
+| 0 | 8 | magic `"KSTASH\0\0"` | equal |
+| 8 | 4 | format version | = 1 |
+| 12 | 4 | `log2(nslots)` | 10–24 |
+| 16 | 8 | `epoch`: random, set when the store is created | any |
+| 24 | 8 | `oldest`: oldest live gen | ≥ 1 |
+| 32 | 8 | `active`: gen being appended to | `oldest ≤ active < oldest + 2¹⁴` |
+| 40 | 8 | `index_id` | ≥ 1 |
+| 48 | 8 | budget `B` | 1 MiB–64 GiB |
+| 56 | 8 | `check` of bytes 0–55, as a record's | equal |
+
+Anything else, or a file that isn't exactly 64 bytes, is no manifest (§10.6). The segment size `S` is derived from
+`B` (§7), not stored: one source for it.
+
+## 4. Generations
+
+Segments are numbered by a 64-bit gen, from 1 per epoch. The live window is `[oldest, active]`, fewer than 2¹⁴
+gens: a roll advances `oldest` to keep it so (10.4), whatever the segments' sizes (empty segments, segments shrunk
+by power loss). A slot stores 16 bits; it resolves to `g = oldest + ((gen16 − oldest) mod 2¹⁶)`, live only if
+`g ≤ active`. A slot whose gen left the window is *dead*: inserts reuse it, readers skip it, and a reader never
+opens a segment outside its window (which is what makes remembering a missing segment safe).
+
+Wraparound needs no handling: after 2¹⁶ gens a dead slot may resolve into the window again and point at an
+unrelated record; that record fails `len`, key or `check` (I1), so it reads as a miss. Prototype: 18.7k gens in
+20 s with `S` = 1 MiB, 0 wrong reads.
+
+## 5. Index
+
+- **Probe**: from `home`, at most 128 slots (`MAX_PROBE`), stop at the first empty one. Readers and writers share
+  the bound, so a garbage or full index costs at most 128 slot reads per probe (prototype: whole index random →
+  12M gets in 0.94 s, all misses).
+- **Insert**: the first slot in the probe that is empty or dead and not taken by this batch. None within 128 →
+  the insert is dropped (`dropped`). Slots are never emptied (only a rebuild clears them), so a reader stopping at
+  an empty slot misses no live entry.
+- **Size**: `nslots` = the power of two ≥ 2.5 × live entries (at creation: 2 × `B` / 1 KiB), clamped to
+  [`2¹⁰`, `cap`], `cap` = the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. Why small at
+  creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it 37% slower
+  (*prototype*); it grows by rebuild. Why capped: the index counts in the budget (I8) and a rebuild holds the whole
+  new table in memory (≤ 256 MiB, ≤ `B` / 8); past the cap, small values get dropped inserts (misses), never more
+  disk or memory. Sizes at the cap (200 B values, `B` = 2 GiB) → 2²⁴ slots, ~6.7M live entries.
+- **Rebuild due** when, at the end of a publish, sampled occupancy > 0.75 (non-empty, live or dead, share of 8
+  index pages of 256 slots), or the index is above the cap for the manifest's `B`. The pages are drawn from the
+  batch's first `fp`: deterministic in simulation, uniform since `fp` is. Why sampling: dead slots are reused only
+  when an insert meets them before an empty slot, so they pile up (prototype: 0.84 after 2.3 × `B` written, every
+  miss probing far); 8 page reads find it. One trigger only: with mixed fingerprints, probe length and dropped
+  inserts follow occupancy, and a trigger on drops alone would rebuild at the same size and drop again.
+- **Rebuild**: under the lock, copy every live slot (or, when the index is unusable, every verifying record of
+  every live segment, checking `len` and the EOF before hashing and resyncing 8 bytes at a time past garbage) into
+  a new table sized as above, reading the old index in chunks. Cost (*prototype*, 256 MiB): 18–21 ms from the
+  index, 40 ms by scan (warm); one rebuild per ~4.5 × `B` written with ~1 KiB values.
+
+## 6. Eviction and lazy promotion
+
+- **Eviction** is FIFO by whole segment: at each roll, `oldest` advances while `sealed + S + index > B` or the
+  window would reach 2¹⁴ gens. Cost: one manifest rename and unlinks (prototype: 0.38 ms median per roll with
+  eviction). No per-entry work: the evicted segment's slots become dead by leaving the window.
+- **Lazy promotion** keeps the working set alive under FIFO (S3-FIFO's "lazy promotion", Yang et al., SOSP 2023):
+  - A hit is a candidate only near eviction: `g < active` and `(active − g) × S ≥ ¾ × (B − index)`, i.e. its
+    segment is in the oldest quarter of a full store. A store that isn't full promotes nothing.
+  - The handle remembers `(key, fp, loc)` of candidates, up to 256 or `S / 8` bytes of records; past that, nothing
+    more.
+  - At the handle's next `put_many`, in the same lock hold, after its own records: for each candidate, check that a
+    slot still holds exactly `(fp, loc)` and that `g` is still in the window and still a candidate; then read and
+    verify the record, append a copy, take that slot for this batch (so no insert of the batch picks it), and
+    rewrite it to the new location. Any check fails → skip.
+  - At `close`, pending promotions are published if the lock is free at once; otherwise dropped.
+  - Why not on every hit: a get never writes or waits. Why near eviction only: an entry is copied at most once per
+    ~¾ of the budget written, and a small store's all-hit builds write nothing (the gate allows ≤ 4 KiB per edit
+    build, §16.6).
+
+## 7. Limits
+
+| | value | why |
+|---|---|---|
+| key | 32 B | hashes; fixed size keeps slots and comparisons simple |
+| value | ≤ 1,048,575 B | 20-bit `len` in a slot; bigger outputs belong in files |
+| budget `B` | 1 MiB–64 GiB, default 256 MiB | above, the index cap (§5) limits entries, not disk |
+| segment `S` | `clamp(pow2 ≤ B / 32, 64 KiB, 64 MiB)`, not an option | eviction granularity ~3% of `B` |
+| segment reservation | `S` + 1 MiB + 48 B, rounded to the page size | a segment ends at most one record past `S` |
+| index | ≤ min(`B` / 8, 256 MiB) | §5 |
+| processes, handles | any; one writer at a time | |
+
+A writer whose options give another `B` than the manifest's writes the new `B` at its next roll. `S` follows: a
+smaller `S` takes effect at the roll after the current segment reaches the old `S`. A handle maps a segment with
+the reservation of the `S` it knew when it opened it; records past that (the active segment after `B` grew) are
+misses for that handle until it reopens the segment after it left the window. Reads are bounded by each file's EOF
+and the reservation, so neither change risks more than misses.
+
+## 8. Checksum
+
+`check` low 32 = CRC32C (Castagnoli) of `key ‖ value`; high 32 = `mix32(key ‖ value)`, a non-linear hash. A hit
+also needs `len` and all 32 key bytes equal (§10.2).
+
+Why two: after power loss a record can be torn at a sector boundary (header and key kept, value tail lost); CRC32C
+alone accepts a random tear with probability 2⁻³²; with an independent second 32 bits, ~2⁻⁶⁴. The threat is
+accidental damage, not an attacker (one who can write the files can write any value): no cryptographic hash
+(SHA-256: +2.5 ms per 5 MB). CRC32 (IEEE) as the second half was rejected: linear like CRC32C, and +9 ms per 5 MB
+in software.
+
+`mix32(m)`, `m` = key ‖ value, `n = |m|`, read as little-endian u64 words with the last one zero-padded:
+
+```
+P1 = 0x9e3779b97f4a7c15   P2 = 0xc2b2ae3d27d4eb4f   P3 = 0x165667b19e3779f9
+a, b, c, d = P1, P2, P1 ^ P2, P3
+each full 32-byte block (w0, w1, w2, w3):  x = rotl((x ^ wi) * P1, 31) for (x, wi) in (a,w0) (b,w1) (c,w2) (d,w3)
+each remaining word w:                      a = rotl((a ^ w) * P1, 31)
+h = rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18) + n
+h = (h ^ h >> 33) * P2;  h = (h ^ h >> 29) * P1;  h = h ^ h >> 32
+mix32 = low 32 bits of h        (all arithmetic mod 2⁶⁴)
+```
+
+Four independent lanes so the multiplies overlap; the rotate carries high bits back down, so a flipped bit spreads
+both ways (a multiply alone only carries upward, and two flips of bit 63 would cancel).
+
+Cost, budget ≤ 0.3 ms per 5 MB (5,000 hits per build). Measured in Kova `--release`, 5,000 × 1 KiB:
+
+| | per 5 MB |
+|---|---|
+| `mix32`, words built from bytes by hand | 1.05 ms |
+| `mix32`, words read with `u64.from_little_endian` | 2.7 ms |
+| std `checksum::crc32c` (table-driven today) | 3.9 ms |
+| CRC32C, SSE4.2 instruction from C (*prototype*) | ~0.3 ms |
+
+`mix32` is over budget today: each 8-byte word costs 8 bounds-checked byte loads; Kova is optimising this case
+(one load per word: ~0.2 ms, as the same loop in Zig). The bench gate (§16.6) measures what ships. Kova's
+`std::checksum` is getting a hardware CRC32C; until the pinned Kova has it, the OS layer's `c.h` supplies it.
+Verification order puts both last: `len` and key compares reject almost every non-hit first.
+
+Assumption: values are not crafted to contain record images. A segment scan (recovery rebuild, §5) that resyncs
+inside a value could index such an image; the threat model above excludes it.
+
+## 9. Invariants
+
+Each is checked by a test (§16): the simulation asserts them after every operation or at quiescence, the fuzzers
+on garbage.
+
+- **I1 Verified means right.** A get returns bytes only from a record of a live gen whose `len` equals the slot's,
+  whose key equals the asked key, and whose `check` matches. Given the contract (§1), those bytes are the value put
+  for the key.
+- **I2 No panic on disk bytes.** Lengths, offsets, gens, sizes and directory names from disk are checked before
+  use; arithmetic on them wraps, saturates or is checked; anything that doesn't verify is a miss. No file content
+  makes a call panic or loop past its bounds; memory per call ≤ the batch + one value + the index (rebuild).
+- **I3 Bounded probe.** No probe reads more than 128 slots; no writer places a slot more than 127 beyond its home.
+- **I4 Nothing mapped shrinks.** No store file is truncated or rewritten except index slot runs; a name is removed
+  and created fresh before reuse.
+- **I5 One writer.** Every change inside `v1/` happens under the writer lock, except creating the directory and
+  `write.lock` (both idempotent; losing either loses an empty store, nothing else).
+- **I6 One view per hold.** Every change in a lock hold is computed from the manifest read (or written) in that
+  hold. The sweep's safety rests on it: no other process creates or names files meanwhile.
+- **I7 Records before slots.** Within a publish, a record's bytes are written before any slot pointing at them.
+- **I8 Budget.** After a roll: live segments + index + manifest ≤ `B` + one record. Not counted: files a
+  long-lived handle still maps after they left its view (until its next refresh, §12).
+- **I9 Window before unlink.** A segment is unlinked only after a manifest with `oldest` past it is durable (the
+  directory synced); an index only after one naming its successor is.
+- **I10 Every manifest written is valid** (§3), and names only files whose contents and directory entries are
+  durable.
+- **I11 Sweep.** After a roll, `v1/` holds `seg.<g>` only for `g` in the window, `index.<index_id>`, `manifest`,
+  `write.lock`, and names that aren't kstash's: orphans of crashed rolls, evictions and rebuilds are gone.
+- **I12 Copy out.** No API returns a pointer or view into a mapping; values are copied into caller buffers.
+- **I13 In bounds.** No access touches a mapped byte at or past the EOF the disk last observed for that file, or
+  past the mapping's reservation.
+- **I14 Epoch-scoped caches.** Everything a handle caches (index, segments, append handle, promotion candidates)
+  belongs to one epoch; a new epoch drops all of it.
+- **I15 One index per merged write.** A merged slot write reads and writes the same `index.<id>`, the one the hold's
+  manifest names.
+- **I16 Progress.** With no crash, fault, concurrent writer or budget change: a value put (not too large, not
+  dropped) is a hit for every handle after its next view refresh, until its segment is evicted; open costs O(1) disk
+  calls whatever the store's size.
+
+## 10. Protocols
+
+A *handle* holds: a view (manifest copy, index handle, segment handles by gen), the writer's append handle, its
+pending promotions, and stats, all scoped to one epoch (I14). Readers take no lock. EOFs are the disk's business:
+`read_at` refreshes a file's EOF once when a read passes it (§15), so the core keeps no EOF cache.
+
+### 10.1 Open
+
+1. The disk creates `<path>/v1/` if missing (its constructor). Opening writes nothing else and never needs write
+   access.
+2. Read `manifest`; valid → open `index.<index_id>`, use it only if its size is exactly right (a writer may have
+   replaced it between the two reads: retry the pair up to 3 times). Otherwise the view is empty: every get misses
+   until a writer creates the store. Prototype: 30–70 µs.
+
+### 10.2 get_many
+
+1. If the view is ≥ 50 ms old, re-read the manifest (10.1 step 2). A new `epoch` drops the view (I14); a new
+   `index_id` switches the index. Then unmap and close what left the view: segments with `g < oldest`, a replaced
+   index, everything of an older epoch. Why only here: values are copied out (I12) and a handle is used by one
+   thread at a time, so between calls no view of a mapping exists; unmapping keeps a long-lived handle from pinning
+   evicted files, file descriptors and mappings (prototype readers held 520–580 at once).
+2. Per key: `fp`, probe (§5). For a slot with equal `fp` whose gen is live and whose `len` fits the rest of `out`:
+   1. Open `seg.<g>` once per handle. Not found → remembered as a miss (safe: the reader never opens a gen
+      outside its window, §4). Any other error → miss, not remembered.
+   2. Read the 48-byte header; compare `len`, key. Read the value straight into the caller's buffer; compute
+      `check` over key ‖ value. All equal → hit; else next slot (a key can have a stale slot and a promoted one).
+   A candidate whose `len` doesn't fit stops the batch before that key.
+3. Misses and every failed read count as misses; nothing in a get returns an error but bad arguments.
+4. A hit near eviction → promotion candidate (§6).
+
+### 10.3 put_many
+
+Without the lock:
+1. Check arguments; drop values over the limit, duplicate keys in the batch, and keys that already hit (these
+   lookups count in no stat and promote nothing).
+2. Serialise the rest as records, `gen` left 0, `check` computed. Why outside: the lock is held ~2.6 ms per 5,000
+   cold records by every later writer at K = 12 (prototype); checksumming 5 MB inside it would add ~1 ms each.
+
+Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put is dropped, `KSTASH_ERR_BUSY`):
+
+3. Refresh: re-read the manifest. Not found, or content invalid → create (10.6). A read error → the put fails
+   (`KSTASH_ERR_IO`); never a wipe on an error. Index not found or wrong size → rebuild from segments (§5); a read
+   error → the put fails. Open `seg.<active>` for append (create if missing); `end` = its size rounded up to 8
+   (skips a torn tail).
+4. Recheck each key with a get against the fresh view; drop those present; compact the buffer.
+5. Append in chunks: if `end ≥ S`, roll (10.4); a chunk is the records that start below `S`; stamp `gen`; one write
+   per chunk at `end`.
+6. Choose a slot per record (§5); then promotions (§6).
+7. Write slots sorted by position; slots ≤ 4 KiB apart merge into one write of the current index bytes with the new
+   slots applied (I15). Why: on btrfs each write call and each dirtied page cost ~2–3 µs; 5,000 separate slot
+   writes took 15 ms, merged 8.4 ms (prototype).
+8. Roll if `end ≥ S`; then rebuild if due (§5): after the roll, so slots its eviction just made dead aren't
+   copied. Unlock.
+
+Edit build (prototype, K = 12): publish 45 µs median, ~1.3 KiB written; cold build 5,000 records: 12.7 ms at
+K = 1, 29.2 ms at K = 12 (mostly lock wait). A disk error mid-publish fails the put; what was written stays as dead
+bytes or unverifiable slots (misses).
+
+### 10.4 Roll
+
+1. If `sync_seal`: sync the active segment.
+2. Remove any `seg.<active+1>`, create it fresh.
+3. Sweep: list `v1/`; remove `seg.<g>` outside `[oldest, active+1]`, `index.<id>` other than `index_id`,
+   `manifest.tmp`; sum the live segments' sizes (saturating).
+4. `oldest'` = advance `oldest` while `sealed + S + index > B` or `active + 1 − oldest' ≥ 2¹⁴`.
+5. Write the manifest with `oldest'`, `active + 1`, the writer's `B` (10.7).
+6. Remove `seg.<oldest .. oldest'−1>`. Switch to the new segment.
+
+### 10.5 Rebuild
+
+1. Build the table in memory (§5).
+2. Remove any `index.<id+1>`; create it fresh; grow it to size; write the non-zero pages; sync it. No manifest
+   names it yet, so no reader opens it; no temporary name needed.
+3. Write the manifest with `index_id + 1`, `nslots` (10.7).
+4. Remove `index.<id>`; map the new one.
+
+### 10.6 Create and wipe
+
+No manifest found, or one whose content is invalid (garbage, another format version inside `v1/`: damage), and the
+lock held: remove every kstash name of §2 except `write.lock` (nothing else: a wrong path loses no user file), then
+create `index.1` as in 10.5 and a manifest with a fresh `epoch` (random from `io`: seeded in simulation),
+`oldest = active = 1`. It is a cache: starting empty is always correct.
+
+### 10.7 Manifest write
+
+Remove `manifest.tmp`; create it; write 64 bytes; sync it; sync the directory (makes the files the manifest names,
+created since the last sync, durable: I10); rename to `manifest`; sync the directory (makes the switch durable
+before anything is unlinked: I9). Readers see the old or the new manifest, never a mix (rename is atomic).
+
+## 11. Crash and race safety
+
+Every read verifies (I1), so no ordering below is needed to avoid wrong data; orderings exist so that finished
+work stays visible (as hits) and so that the root survives.
+
+| writer state when a reader looks, or when it is killed | reader sees | next writer does |
+|---|---|---|
+| records partly written (10.3 step 5) | slots not yet there: miss | appends after the torn tail (`end` rounded up) |
+| records written, some slots written (step 7) | hits for written slots, misses for the rest | records without slots stay as dead bytes until eviction |
+| slot write torn mid-16 bytes | `fp` or `loc` garbage → verify fails → miss | — |
+| promotion copy appended, slot not rewritten | the old copy: hit | the copy stays as dead bytes |
+| new segment created, manifest not switched (10.4 2–5) | old window: nothing points into it | sweep removes it (`g > active`) |
+| manifest switched, evicted segments not unlinked | stale readers: hits from them (still whole) | sweep removes them |
+| `index.<id+1>` created, manifest not switched | old index | the next rebuild removes and recreates it; else the sweep removes it |
+| manifest switched, old index not removed | stale index until refresh: misses for newer entries | sweep removes it |
+| wiped and recreated (epoch changes) | its old view until refresh; records still verify (I1) | — |
+
+- `kill -9` leaves the page cache, so a killed writer's completed writes stay; the kernel releases its `flock`.
+  A write cut short by the kill is a torn record or slot run: misses. Prototype: 49 kills (31 random, 15 at each
+  write-path point, 3 in rebuilds) under 2,489 edit builds and a verifying reader (12.9M gets): 0 wrong; verify
+  after: 12M gets, 0 wrong; orphans swept.
+- Readers never block writers and hold no shared state: no reader table, nothing a dead reader leaves behind.
+- A reader's mappings of unlinked files stay valid (POSIX); it never touches bytes past the EOF it checked (I13),
+  and nothing mapped shrinks (I4), so kstash causes no `SIGBUS`. Prototype: 25M racing gets over 18.7k gens and 280
+  rebuilds, 0 wrong, no `SIGBUS`.
+
+### Power loss
+
+Synced: a new index before any manifest names it; each manifest before its rename, with the directory synced
+before the rename (the files it names) and after (the switch); a sealed segment only with `sync_seal`. Nothing
+else: a publish never syncs.
+
+Lost after power loss: unsynced segment data and slot writes (on Linux, typically the last ~30 s of puts), any
+directory change since the last manifest switch. What comes back is still a store:
+
+- Manifest: the last one switched, or the one before (power lost between rename and the sync after it): both
+  whole and valid (I10).
+- Index named by it: durable, right size (I10); its later slot writes may be lost or point at lost record bytes →
+  misses.
+- Segments: may be shorter or have zero-filled holes; a record torn at a sector boundary fails `check` (§8).
+- Segments created since the last switch may vanish (the writer recreates `seg.<active>`); unlinks after a switch
+  may be undone (the sweep removes them again).
+
+Cost: 3 syncs per roll (+1 with `sync_seal`), 4 per rebuild, roughly one roll per `S` bytes written; none per
+publish. Why not sync data: a lost entry is a miss, and syncing 8 MiB per roll would cost ~10–50 ms inside the
+lock. `sync_seal` is for users who want a warm cache after power loss. On macOS the OS layer syncs with
+`F_FULLFSYNC`.
+
+## 12. Concurrency within a process
+
+- A handle is used by one thread at a time; it may move between threads (`std::AnyThread`). Many handles, in one
+  process or many, on one directory: each takes the `flock` on its own open of `write.lock`, so they exclude each
+  other like processes.
+- A mapping is unmapped only between calls, once its file left the handle's view (10.2 step 1); so a long-lived
+  handle pins evicted files for at most one refresh interval.
+- After `fork`, the child opens its own handle; using the parent's is undefined.
+
+## 13. Kova API
+
+The core is generic over the disk (§15) and every function takes `io: std::Io` last. Keys are a flat `[]u8` of
+32-byte keys, as at the C boundary, so neither side converts.
+
+```
+pub struct Options { pub budget: u64 = 256 MiB, pub lock_timeout: std::Duration = 1s, pub sync_seal: bool = false }
+pub enum OpenError { BadOptions, Io { error: std::IoError } }
+pub enum PutError { BadArguments, Busy, Io { error: std::IoError } }
+pub struct Stats { ... }                                              // the fields of KstashStats (§14)
+pub fn Store<D: Disk>.open(disk: own D, opts: Options, io) Store<D>!OpenError
+pub fn (s: mut Store<D>)->get_many(keys: []u8, out: mut []u8, lens: mut []u32, io) usize!ArgumentError
+pub fn (s: mut Store<D>)->put_many(keys: []u8, values: []u8, lens: []u32, io) !PutError
+pub fn (s: Store<D>).stats() Stats
+pub fn (s: own Store<D>).close(io)                                    // publishes promotions if the lock is free
+```
+
+`get_many` packs values in key order into `out`, sets `lens[i]` to the length or `MISS`, and returns how many keys
+it answered; it stops before a key whose candidate slot's `len` doesn't fit what's left of `out`.
+`out.len() ≥ MAX_VALUE` guarantees progress.
+
+## 14. C API
+
+`kstash.h` as `kova build` writes it from the root module's `export fn`s (library `libkstash`, prefix `kstash_`;
+the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the
+header has no `io` parameter: C's call gets the real one.
+
+```c
+#define KSTASH_OK            INT32_C(0)
+#define KSTASH_ERR_ARG       INT32_C(-1)   /* bad lengths or options */
+#define KSTASH_ERR_IO        INT32_C(-2)
+#define KSTASH_ERR_NOSPACE   INT32_C(-3)
+#define KSTASH_ERR_PERM      INT32_C(-4)
+#define KSTASH_ERR_BUSY      INT32_C(-5)   /* writer lock not free within lock_timeout_ms; put dropped */
+#define KSTASH_MISS          UINT32_C(0xFFFFFFFF)
+#define KSTASH_MAX_VALUE     UINT32_C(1048575)
+#define KSTASH_SYNC_SEAL     UINT32_C(1)
+
+typedef struct Kstash Kstash;
+typedef struct KstashOptions {   /* zero = default */
+    uint64_t budget;             /* bytes, 1 MiB–64 GiB; default 256 MiB */
+    uint32_t lock_timeout_ms;    /* default 1000 */
+    uint32_t flags;              /* KSTASH_SYNC_SEAL */
+} KstashOptions;
+typedef struct KstashStats {
+    uint64_t gets, hits, misses, verify_failures;
+    uint64_t written, present, too_large, dropped, promoted;
+    uint64_t rolls, evicted, rebuilds, wipes;
+    uint64_t lock_wait_ns, locked_ns, bytes_written;
+} KstashStats;
+
+Kstash *kstash_open(const char *path, size_t path_len, KstashOptions opts, int32_t *status); /* NULL if there is none */
+int64_t kstash_get_many(Kstash *s, const uint8_t *keys, size_t keys_len, uint8_t *out, size_t out_len,
+                        uint32_t *lens, size_t lens_len);
+int32_t kstash_put_many(Kstash *s, const uint8_t *keys, size_t keys_len, const uint8_t *values, size_t values_len,
+                        const uint32_t *lens, size_t lens_len);
+void kstash_stats(const Kstash *s, KstashStats *out);
+void kstash_close(Kstash *s); /* s may be NULL */
+```
+
+- `get_many` returns the number of keys answered (§13) or `KSTASH_ERR_ARG`.
+- `put_many`: `values` packed, `lens[i]` per key; `KSTASH_OK` or an error; per-item outcomes are in the stats.
+- Pointers not marked "may be NULL" must be non-NULL even when their length is 0: Kova checks at entry, and a
+  failed check aborts.
+- Batch-first: one call per batch. Memory: `open` allocates, `close` frees; `get_many` allocates nothing per call.
+- No pointer into a mapping crosses the API (I12).
+- The ABI is versioned with the library; `KstashOptions` and `KstashStats` change only with a new major version.
+- Linking: `libkstash.a` is one prelinked object, all runtime symbols local, needs only libc (+ pthread before
+  glibc 2.34); it starts no threads and installs no signal handlers (prototype: +32 KB to a stripped binary).
+  The Kova compiler links a prebuilt `libkstash.a` per target, built by a pinned `kova`.
+
+## 15. Modules
+
+```
+kova.toml             name = "kstash"
+c.h                   mmap, munmap, open/fstat/close for mapping, fsync of a directory fd; CRC32C until std has it
+src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
+src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
+                      rebuild, wipe; no C, no OS calls
+src/fsdisk/           FsDisk: Disk over std::fs (tests in testing::World; any platform)
+src/osdisk/           OsDisk: FsDisk for writes, directory, lock and sync; mmap reads through c.h
+src/sim/              test files only: PowerLossDisk, actor programs, the model-based simulation (§16)
+cmd/kstash/           tool: stat, verify, rebuild, fill (also the real-OS suites' driver)
+bench/                build-cache benchmark harness with a kstash backend
+```
+
+Why the split: only reads are hot. `OsDisk` maps the index and segments because `pread` costs ≥ 5 ms per 5,000
+hits against 0.85 ms mapped (prototype), and std has no `mmap`. Everything else (writes, rename, remove, lock,
+sync) is a few calls per publish and goes through `std::fs` in both disks: one implementation, run in
+`testing::World` as `FsDisk`, and C only where std has no call.
+
+### Disk interface
+
+Every method takes `io: std::Io` last (`OsDisk` passes it to std, ignores it for mmap). Files are named by an enum
+(`Manifest`, `ManifestTmp`, `Index { id }`, `Segment { gen }`), never by path: the disk owns `<path>/v1/`, and a
+test disk can tell what each write is.
+
+| method | contract |
+|---|---|
+| `open_read(name) ?File!IoError` | null only if not found |
+| `read_at(f, off, buf: mut []u8) bool` | fills `buf` whole or returns false; past the known EOF it refreshes the EOF once; never past the reservation (I13); copies, never a view |
+| `size(f) u64!IoError` | current size |
+| `open_append(name) File!IoError` | writable; creates if missing |
+| `create(name) File!IoError` | removes a leftover, creates fresh (exclusive) |
+| `write_at(f, off, bytes) !IoError` | may be cut short by a kill or power loss |
+| `grow(f, n) !IoError` | sparse extension; never shrinks (I4) |
+| `sync(f) !IoError`, `sync_dir() !IoError` | durability points (§11) |
+| `rename(from, to)`, `remove(name)`, `list() List<Name>` | atomic rename; removing a missing name is fine; `list` returns kstash's names only |
+| `lock(timeout) bool!IoError`, `unlock()` | exclusive writer lock on `write.lock`, created if missing |
+| `close(f)` | between calls only (§12); `OsDisk` unmaps |
+
+`read_at` copies because the value is copied into the caller's buffer anyway: on `OsDisk` it is a copy out of the
+mapping, the same copy a view would need later; on `FsDisk` a `pread`. No view of a mapping exists outside
+`OsDisk`, which is what makes I12 hold by construction and unmapping between calls safe.
+
+## 16. Tests
+
+Oracle everywhere: each test key's value is a pure function of the key (`value(key)`), so any process checks any
+hit with no shared state: right bytes or a miss.
+
+1. **Unit** (`src/core`): codecs round-trip; `mix32` and `fp` test vectors; probe and insert at the table's end;
+   sizing and caps; window resolution across wraparound; name parsing (overflow, leading zeros).
+2. **Fuzz** (I2, I3, I13): seeded garbage and mutations of manifests, slots, record headers, whole index files,
+   segments and directory names (random, zeroed pages, `0xff` pages, real fingerprints with bogus locations,
+   stale copies): no panic, ≤ 128 slot reads per probe, misses only, and new puts hit afterwards (old entries may
+   stay lost). Thousands of cases per run.
+3. **Simulation** (`src/sim`, `testing::World`): the core called directly over `FsDisk` wrapped by
+   `PowerLossDisk`. K simulated processes (`sim.set_program` + `process::Child`) run seeded scripts of
+   `get_many`/`put_many` over shared and private key sets, plus reader actors that never reopen (stale views); small
+   `B` and `S` so rolls, evictions, promotions and rebuilds happen every few batches. Kills: seeded
+   `Child.signal(Kill)` at random times, and deterministically at the n-th disk mutation of a scripted put (the
+   wrapper disk sleeps there; the parent kills): every step of 10.3–10.7. Faults: the wrapper disk returns
+   `NoSpace` or `Device` on the n-th call of a kind (the simulator itself never fails a call). Checks: every hit
+   equals `value(key)` (an actor exits non-zero on a wrong read); I3–I15 at each quiescent point; I16 when no
+   fault, kill or budget change is active; all-hit builds on a store that isn't full write 0 bytes. Run over
+   ≥ 10,000 seeds.
+4. **PowerLossDisk** (test-only, wraps `FsDisk`). Simulated processes share the disk but no memory, so its record
+   lives on the simulated disk, in `/plj/journal`, appended only by the writer-lock holder (I5: that is every
+   mutation; the directory and `write.lock` creations are outside it). Each journal record: `u32 kind, u32 len,
+   u64 seq, payload, u64 check` (check as a record's); a record that fails its check ends the journal (a killed
+   process's append may be cut short), and the next lock holder appends after the last good one. The record is
+   written before the mutation it describes, and on taking the lock the disk first redoes the last good record:
+   every kind is idempotent (write, grow, sync, create if missing, rename if the source exists, remove), so the
+   journal always matches the disk.
+   - kinds: `Base { file, sector, bytes }` (a sector's content before its first unsynced write), `Write { file,
+     off, bytes }`, `Grow { file, size }`, `Sync { file }`, `Create { name, file }`, `Rename { from, to, file,
+     replaced }`, `Remove { name, file }` (the file is moved to `/plj/dead/<file>`, not deleted), `SyncDir`. Files
+     are numbered by the disk (inode-like), so data follows renames.
+   - `power_loss(seed)`, run by the parent with every process dead: each sector with unsynced writes takes one of
+     its versions (synced base, or after any of its writes, chosen independently: reordering and tearing at sector
+     granularity); each file one of its sizes since its last sync (bytes past it gone, never-kept bytes below it
+     zero); directory changes since the last `SyncDir` keep a seeded prefix (Linux file systems commit metadata in
+     order; a rename is whole or absent); dropped creates vanish with their data, dropped removes come back. The
+     result is written over the simulated files, the journal cleared. Sector size 4 KiB, or 512 B by option.
+   - Checks after each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
+   - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
+5. **Real OS** (`cmd/kstash`, scripts): ported from the prototype's suites: crash loop (random `kill -9` and kills
+   at each write-path point, edit builds and a long-lived verifying reader beside it); corruption (the modes of 2);
+   races (3 writers, 4 readers that never reopen, 4 that do, an edit-build loop; `S` = 64 KiB–1 MiB for many gens
+   and rebuilds); fill to 4.7 × `B` (flat publish cost, I8). 0 wrong reads, no `SIGBUS`/`SIGSEGV`/abort.
+6. **Bench and gate** (`bench/`): the build-cache workload (32-byte keys, values 200 B–16 KiB, median 423 B;
+   K = 1, 4, 12 fresh processes; small and full store) against SQLite, LMDB, libmdbx on one host in one session.
+   Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; ≤ 4 KiB written per edit build;
+   0 wrong reads in every suite.
+7. **Power loss on a real disk**: Linux `dm-log-writes` under the crash suite's writers; replay every prefix of
+   the write log (or every flush/FUA point plus random ones); each image: opens, right bytes or misses, accepts
+   puts. Also checks `OsDisk`'s syncs.
+
+## 17. What depends on Kova
+
+- Simulated kills (16.3): a killed child's `fs::Lock` must be free when `wait` returns, and its in-flight
+  directory calls landed; the pinned Kova has the first.
+- C exports (14): `io` in an `export fn` (C passes none; Kova code passes its own). Until then everything below
+  the exports is built and tested; the exports wait.
+- Hardware CRC32C in `std::checksum`; until then `c.h`, and `FsDisk` tests use std's software CRC32C (slow, same
+  values).
+- `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
+- `fs::sync_dir`; until then `OsDisk` syncs a directory through `c.h`, and `FsDisk` records the call only
+  (`PowerLossDisk` gives it its meaning in simulation).
+
+## 18. Decisions not taken
+
+- **Copy-on-write B+tree over mmap (LMDB)**: ~2× disk at the same data, a reader table in shared memory whose stale
+  slots pin pages (seen: 71 → 1,129 MiB after one stale slot), ordering and transactions nobody here uses.
+- **Bitcask**: loads its key directory at open, which is the slow start Mesa's single-file cache hit.
+- **SQLite**: 5.2–12.1 ms per 5,000 hits against 0.85–3.1 (prototype), WAL unbounded without a manual cap, 25–55
+  KiB written per edit build.
+- **Zero-copy gets**: values as views into mappings forced "never unmap" (long-lived processes pinned evicted
+  files) and still produced wrong bytes once a mapping cache unmapped (prototype bug); copying costs one copy the
+  caller needs anyway, and makes unmapping between calls safe.
+- **Wipe on another format version**: two library versions sharing a directory would wipe each other forever; a
+  directory per version instead.
+- **Backward-shift deletion at eviction** instead of rebuilds: dirties the whole index on every eviction.
+- **Index sized for the smallest record up front**: 64 MiB for every 256 MiB store, mostly sparse, and slower cold
+  publishes; rebuild-and-grow instead.
+- **A sync per publish**: ~ms per publish for durability a cache doesn't need.
+- **Promotion on every hit in the oldest quarter of the window**: on a store that isn't full that is every hit,
+  ~100–256 KiB written per all-hit build.
