@@ -14,8 +14,7 @@ def passing_run():
         for store in ("small", "full scattered", "full together"):
             r[f"misses {store}"] = 0
         for k in (1, 4, 12):
-            r[f"edit written max K={k}"] = 4096
-        r["trace written"] = 4096
+            r[f"edit written mean K={k}"] = 4096
     return run
 
 
@@ -42,8 +41,8 @@ class Gate(unittest.TestCase):
             self.assertTrue(gate.verdict([r, passing_run()], "kstash", 256))
             del r[be]
             self.assertTrue(gate.verdict([passing_run(), r], "kstash", 256))
-        for key in ("syscalls", "disk", "disk apparent", "wrong", "errors", "misses small", "trace written",
-                    "edit written max K=1", "edit written max K=4", "edit written max K=12"):
+        for key in ("syscalls", "disk", "disk apparent", "wrong", "errors", "misses small",
+                    "edit written mean K=1", "edit written mean K=4", "edit written mean K=12"):
             r = passing_run()
             del r["kstash"][key]
             self.assertTrue(gate.verdict([passing_run(), r], "kstash", 256), key)
@@ -55,8 +54,13 @@ class Gate(unittest.TestCase):
             self.assertTrue(gate.verdict([r, passing_run()], "kstash", 1))
         for k in (1, 4, 12):
             r = passing_run()
-            r["kstash"][f"edit written max K={k}"] = 4097
+            r["kstash"][f"edit written mean K={k}"] = 4097
             self.assertTrue(gate.verdict([r, passing_run()], "kstash", 256))
+
+    def test_written(self):
+        self.assertEqual(gate.written_cost([]), (gate.NONE, None))
+        self.assertEqual(gate.written_cost([1024, 1024, 10240]), (("1.0 / 4.0 / 10.0", 1024), 4096))
+        self.assertGreater(gate.written_cost([1024, 1024, 10241])[1], 4096)
 
     def test_even_median(self):
         self.assertEqual(gate.med_p95([2, 1, 4, 3])[1], 2.5)

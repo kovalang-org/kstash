@@ -363,6 +363,49 @@ test "duplicate, oversize and present keys are dropped; the first value wins" (
     testing::expect(hit(mut s, 0, 10, io))
 }
 
+test "recheck compacts a larger record over a smaller racing put" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 1, 1, io)
+    // No view before the lock, as if another writer created the store during the put.
+    s->close_index(io)
+    var keys = List<u8>.new()
+    var values = List<u8>.new()
+    let lens: [4]u32 = [10, 1, 4096, 40]
+    for i in 0..<lens.len() {
+        keys->append(test_key(u64(i)))
+        values->append(test_value(test_key(u64(i)), lens[i]))
+    }
+    try s->put_many(keys, values, lens, io)
+    testing::expect(s.stats().present == 1 && s.stats().written == 4)
+    for i in 0..<lens.len() {
+        testing::expect(hit(mut s, u64(i), lens[i], io))
+    }
+}
+
+test "a dense recheck across index chunks keeps racing puts and their collisions" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(4 * SMALL_BUDGET, io)
+    try put_range(mut s, 0, 512, 8, io)
+    testing::expect(s.m.slots() == 2 * INDEX_CHUNK)
+    // The fresh index needed only the occupancy sample. The new slots must now be preserved.
+    testing::expect(s.disk.index_read == SAMPLE_PAGES * PAGE)
+    s->close_index(io)
+    // Read the manifest and one chunk, then fail the next chunk. No partial publish.
+    s.disk->fail(Call.LockedReadAt, 2, std::IoError.Device, false)
+    testing::expect(
+        put_range(mut s, 0, 768, 16, io).error == PutError.Io{ cause: std::IoError.Device },
+    )
+    testing::expect(s.stats().written == 512)
+    s->close_index(io)
+    try put_range(mut s, 0, 768, 16, io)
+    testing::expect(s.stats().present == 512 && s.stats().written == 768)
+    testing::expect(hits(mut s, 0, 512, 8, io) == 512)
+    testing::expect(hits(mut s, 512, 768, 16, io) == 256)
+}
+
 test "bad lengths are refused" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
@@ -811,6 +854,21 @@ test "a missing or wrong-size index is rebuilt from the segments" (sim: testing:
     testing::expect(s.stats().rebuilds == 2)
     testing::expect(hits(mut s, 0, 30, 100, io) == 30)
     testing::expect(hits(mut s, 100, 102, 100, io) == 2)
+}
+
+test "an index rebuilt under the lock is not fresh: its slots are rechecked and kept" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 300, 100, io)
+    s.disk->drop_file(Name.Index{ id: 1 })
+    // No view before the lock: only the recheck against the rebuilt index finds the first 300.
+    s->close_index(io)
+    try put_range(mut s, 0, 600, 100, io)
+    testing::expect(s.stats().rebuilds == 1)
+    testing::expect(s.stats().present == 300 && s.stats().written == 600)
+    testing::expect(hits(mut s, 0, 600, 100, io) == 600)
 }
 
 // A record as a writer stamps it in segment `gen`.

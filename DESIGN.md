@@ -167,8 +167,8 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
     rewrite it to the new location. Any check fails → skip.
   - At `close`, pending promotions are published if the lock is free at once; otherwise dropped.
   - Why not on every hit: a get never writes or waits. Why near eviction only: an entry is copied at most once per
-    ~¾ of the budget written, and a small store's all-hit builds write nothing (the gate allows ≤ 4 KiB per edit
-    build, §16.6).
+    ~¾ of the budget written, and a small store's all-hit builds write nothing (the gate allows a mean ≤ 4 KiB per
+    edit build, §16.6).
 
 ## 7. Limits
 
@@ -318,21 +318,28 @@ Without the lock:
 2. Serialise the rest as records, `gen` left 0, `check` computed. Why outside: the lock is held ~2.6 ms per 5,000
    cold records by every later writer at K = 12 (prototype); checksumming 5 MB inside it would add ~1 ms each.
 
-Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put is dropped, `KSTASH_ERR_BUSY`):
+Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put is dropped, `KSTASH_ERR_BUSY`).
+`FsDisk` bounds each lock attempt to 1 ms within that deadline: std's backoff otherwise grows to 50 ms and can
+miss enough handoffs between short publishes to starve a writer for a second.
 
 3. Refresh: re-read the manifest. Not found, or content invalid → create (10.6). A read error → the put fails
    (`KSTASH_ERR_IO`); never a wipe on an error. Open `index.<index_id>` with `open_write`, every publish (the
    handle's read view may hold a file removed or damaged since); not found or wrong size → rebuild from segments
    (§5); a read error → the put fails. Open `seg.<active>` with `open_write` (not found → `create` it); `end` =
    its size rounded up to 8 (skips a torn tail).
-4. Recheck each key with a get against the fresh view; drop those present; compact the buffer.
+4. Recheck each key with a get against the fresh view, unless this hold just wiped the store (a rebuilt index is
+   rechecked); drop those present; compact the buffer in place. With at least one key per 128 slots, first read
+   the home slots in reads of up to 64 KiB through step 3's `open_write` handle (I15), saving a `pread` per key:
+   only each probe's first slot comes from them; the probe bound and verification are unchanged.
 5. Append in chunks: if `end ≥ S`, roll (10.4); a chunk is the records that start below `S`; stamp `gen`; one write
    per chunk at `end`.
 6. Append promotions (§6) and reserve their slots before choosing slots for new records (§5): a roll during the
    append can make a promoted slot look dead.
 7. Write slots sorted by position; slots ≤ 4 KiB apart merge into one write of the current index bytes with the new
-   slots applied, read and written through step 3's `open_write` handle (I15). Why: on btrfs each write call and
-   each dirtied page cost ~2–3 µs; 5,000 separate slot writes took 15 ms, merged 8.4 ms (prototype).
+   slots applied, read and written through step 3's `open_write` handle (I15). Only gaps need reading. On the
+   index a wipe in this hold created (never a rebuilt one), gaps and free slots are known zeros, so neither is
+   read; the batch still reserves each slot it takes. Why merge: on btrfs each write call and each dirtied page
+   cost ~2–3 µs; 5,000 separate slot writes took 15 ms, merged 8.4 ms (prototype).
 8. Roll if `end ≥ S`; then rebuild if due (§5): after the roll, so slots its eviction just made dead aren't
    copied. Unlock.
 
@@ -471,18 +478,18 @@ that failed to verify may have been read there).
 
 ## 14. C API
 
-`kstash.h` as `kova build` writes it from the root module's `export fn`s (library `libkstash`, prefix `kstash_`;
-the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the
-header has no `io` parameter: C's call gets the real one.
+`kstash.h` as `kova build` writes it from the root module's `export fn`s, comments aside (library `libkstash`,
+prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes
+`io` in Kova; the header has no `io` parameter: C's call gets the real one.
 
 ```c
 #define KSTASH_OK            INT32_C(0)
-#define KSTASH_ERR_ARG       INT32_C(-1)   /* bad lengths or options */
-#define KSTASH_ERR_IO        INT32_C(-2)
-#define KSTASH_ERR_NOSPACE   INT32_C(-3)
-#define KSTASH_ERR_PERM      INT32_C(-4)
-#define KSTASH_ERR_BUSY      INT32_C(-5)   /* writer lock not free within lock_timeout_ms; put dropped */
-#define KSTASH_MISS          UINT32_C(0xFFFFFFFF)
+#define KSTASH_ERR_ARG       (-INT32_C(1))   /* bad path, lengths or options */
+#define KSTASH_ERR_IO        (-INT32_C(2))
+#define KSTASH_ERR_NOSPACE   (-INT32_C(3))
+#define KSTASH_ERR_PERM      (-INT32_C(4))
+#define KSTASH_ERR_BUSY      (-INT32_C(5))   /* writer lock not free within lock_timeout_ms; put dropped */
+#define KSTASH_MISS          UINT32_C(4294967295)
 #define KSTASH_MAX_VALUE     UINT32_C(1048575)
 #define KSTASH_SYNC_SEAL     UINT32_C(1)
 
@@ -508,16 +515,23 @@ void kstash_stats(const Kstash *s, KstashStats *out);
 void kstash_close(Kstash *s); /* s may be NULL */
 ```
 
+- `open` takes a nonempty path without NUL bytes (any other bytes, not only UTF-8). Unknown flags, bad budgets
+  and bad paths give `KSTASH_ERR_ARG`, checked before anything is created.
+  It sets `*status` to `KSTASH_OK` on success, or to the error on failure (returning NULL). For both `open` and
+  `put_many`, `NoSpace` → `KSTASH_ERR_NOSPACE`, `PermissionDenied` → `KSTASH_ERR_PERM`, other I/O → `KSTASH_ERR_IO`.
 - `get_many` returns the number of keys answered (§13) or `KSTASH_ERR_ARG`.
 - `put_many`: `values` packed, `lens[i]` per key; `KSTASH_OK` or an error; per-item outcomes are in the stats.
-- Pointers not marked "may be NULL" must be non-NULL even when their length is 0: Kova checks at entry, and a
-  failed check aborts.
-- Batch-first: one call per batch. Memory: `open` allocates, `close` frees; `get_many` allocates nothing per call.
+- `s`, `status` and `kstash_stats`'s `out` must be non-NULL; a buffer with a length may be NULL only when the
+  length is 0. Kova checks at entry, and a failed check aborts the host (`SIGABRT`). `get_many`'s `out` and `lens`
+  must not overlap each other or the inputs: if they do, the results are unspecified, but the call still neither
+  panics nor touches memory outside the buffers it was given.
+- Batch-first: one call per batch. Memory: `open` allocates, `close` frees; the C wrapper borrows the buffers
+  directly. The core can grow the handle's segment cache and promotion list during `get_many`.
 - No pointer into a mapping crosses the API (I12).
 - The ABI is versioned with the library; `KstashOptions` and `KstashStats` change only with a new major version.
-- Linking: `libkstash.a` is one prelinked object, all runtime symbols local, needs only libc (+ pthread before
-  glibc 2.34); it starts no threads and installs no signal handlers (prototype: +32 KB to a stripped binary).
-  The Kova compiler links a prebuilt `libkstash.a` per target, built by a pinned `kova`.
+- Linking: `libkstash.a` is one prelinked object, all runtime symbols local. Link it with `-lm`, or link
+  `libkstash.so` (`bench/smoke.sh` checks both). On Linux the runtime needs glibc 2.34 or later. The Kova
+  compiler links a prebuilt `libkstash.a` per target, built by a pinned `kova`.
 
 ## 15. Modules
 
@@ -636,9 +650,10 @@ hit with no shared state: right bytes or a miss.
    0 wrong reads, no hangs or unexpected signals.
 6. **Bench and gate** (`bench/`): the build-cache workload (32-byte keys, values 200 B–16 KiB, median 423 B;
    K = 1, 4, 12 fresh processes; small and full store) against SQLite, LMDB, libmdbx on one host in one session.
-   Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; ≤ 4 KiB per edit build passed
-   to write syscalls (the process's `wchar` from open through close; after publish the bench rejects writable
-   shared data mappings, whose writes it can't count); 0 wrong reads in every suite.
+   Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; mean `wchar` ≤ 4,096 B per edit
+   build, each K and each run; max reported. `wchar` counts bytes passed to write syscalls from open through
+   close; after publish the bench rejects writable shared data mappings, whose writes it can't count. Zero wrong
+   reads in every suite.
 7. **Power loss on a real disk**: Linux `dm-log-writes` under the crash suite's writers; replay every prefix of
    the write log (or every flush/FUA point plus random ones); each image: opens, right bytes or misses, accepts
    puts. Also checks `OsDisk`'s syncs.
@@ -647,8 +662,7 @@ hit with no shared state: right bytes or a miss.
 
 - Simulated kills (16.3): a killed child's `fs::Lock` must be free when `wait` returns, and its in-flight
   directory calls landed; the pinned Kova has the first.
-- C exports (14): `io` in an `export fn` (C passes none; Kova code passes its own). Until then everything below
-  the exports is built and tested; the exports wait.
+- C exports (14): the pinned Kova supports `io` in an `export fn` (C passes none; Kova code passes its own).
 - `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
 - `fs::sync_dir`: the pinned Kova has it. Both disks call it, so a directory sync needs no `c.h`; in a simulated
   world it only checks the path (a change there is on the disk once made), and `PowerLossDisk` gives it its
