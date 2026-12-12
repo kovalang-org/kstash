@@ -515,7 +515,8 @@ src/core/             Disk interface, formats + checksum, index, Store<D: Disk>:
 src/fsdisk/           FsDisk: Disk over std::fs (tests in testing::World; any platform)
 src/osdisk/           OsDisk: FsDisk for writes, directory, lock and sync; mmap reads through c.h
 src/sim/              test files only: PowerLossDisk, actor programs, the model-based simulation (§16)
-cmd/kstash/           tool: stat, verify, rebuild, fill (also the real-OS suites' driver)
+cmd/kstash/           tool: stat, verify, rebuild, fill
+tests/                real-OS suites (§16.5): `real_os.py` runs them; `driver.c`, one store process over the C API
 bench/                build-cache benchmark harness with a kstash backend
 ```
 
@@ -611,10 +612,13 @@ hit with no shared state: right bytes or a miss.
      stale blocks in place of lost data.
    - Checks after each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
    - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
-5. **Real OS** (`cmd/kstash`, scripts): ported from the prototype's suites: crash loop (random `kill -9` and kills
-   at each write-path point, edit builds and a long-lived verifying reader beside it); corruption (the modes of 2);
-   races (3 writers, 4 readers that never reopen, 4 that do, an edit-build loop; `S` = 64 KiB–1 MiB for many gens
-   and rebuilds); fill to 4.7 × `B` (flat publish cost, I8). 0 wrong reads, no `SIGBUS`/`SIGSEGV`/abort.
+5. **Real OS** (`tests/real_os.py`, Linux): crash loop (random `kill -9` beside edit builds and verifying
+   readers; separately, replay identical puts and kill after each successful create, lock, mutation and sync,
+   checking the libc call prefix with `tests/kill.c` and linker `--wrap`, no library hook); corruption (the modes
+   of 2, FIFOs, links, directories); races (3 writers, 4 readers that never reopen, 4 that do, an edit-build loop;
+   `S` = 64 and 512 KiB for many gens and rebuilds); fill past 4.7 × `B` (compare publish cost before and after
+   `B`; check ≤ 1.1 × `B` at rest and in samples, reporting a rebuild's temporary second index separately).
+   0 wrong reads, no hangs or unexpected signals.
 6. **Bench and gate** (`bench/`): the build-cache workload (32-byte keys, values 200 B–16 KiB, median 423 B;
    K = 1, 4, 12 fresh processes; small and full store) against SQLite, LMDB, libmdbx on one host in one session.
    Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; ≤ 4 KiB per edit build passed
