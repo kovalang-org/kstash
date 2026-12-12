@@ -1,0 +1,165 @@
+// Store-level fuzz (§16.2). Damage files *between* calls, without a journal that
+// might repair them. Every hit must still equal value(key); old keys can be lost.
+import std
+import std::fs
+import std::random
+import std::testing
+import std::time
+import kstash::core
+
+fn damage(mode: u64, io: std::Io) !std::IoError {
+    let names: [3]String = ["manifest", "index.1", "seg.1"]
+    let which: usize = usize(mode % 3)
+    let path: String = "${DIR}/${names[which]}"
+    var bytes: List<u8> = try read_from(path, 0, io)
+    let at: usize = random::below(bytes.len(), io)
+    match mode / 3 {
+        0 => random::fill(mut bytes, io)
+        1 => bytes = filled(bytes.len(), 0)
+        2 => bytes = filled(bytes.len(), 0xff)
+        3 => bytes->keep_first(at)
+        4 => bytes[at] ^= 1 << random::below(u8(8), io)
+        5 => random::fill(mut bytes[at..], io)
+        9 => {
+            // A hole, not a truncation: leave a valid prefix and often a suffix too.
+            let end: usize = at + 1 + random::below(bytes.len() - at, io)
+            bytes[at..<end] = filled(end - at, 0)
+        }
+        _ => {
+            match which {
+                0 => {
+                    // Reach past the manifest checksum into field validation, and
+                    // sometimes through that too (e.g. missing index, changed epoch).
+                    let off: usize = 16 + random::below(usize(4), io) * 8
+                    random::fill(mut bytes[off..<(off + 8)], io)
+                    bytes[56..] = u64.to_little_endian(core::check64(bytes[..<32], bytes[32..<56]))
+                }
+                1 => {
+                    // True fingerprint, live gen, pointing at another record of the
+                    // same length, a random location, or beyond the reservation.
+                    let fp: u64 = core::fingerprint(key(0, 97))
+                    let slots: usize = bytes.len() / 16 - usize(core::MAX_PROBE)
+                    let home: usize = (usize(fp) & (slots - 1)) * 16
+                    let loc: u64
+                    match mode / 3 {
+                        6 => loc = core::pack_loc(1, core::record_size(97), 97)
+                        7 => loc = core::pack_loc(1, 0x7ffffff8, core::MAX_VALUE)
+                        _ => loc = (random::seed(io) & 0xffffffffffff) | (u64(1) << 48)
+                    }
+                    bytes[(home + 8)..<(home + 16)] = u64.to_little_endian(loc)
+                }
+                _ => {
+                    // Scan untrusted records rather than just looking them up.
+                    random::fill(mut bytes[..<at], io)
+                    try fs::remove("${DIR}/index.1", io)
+                }
+            }
+        }
+    }
+    try write_file(path, bytes, io)
+}
+
+fn fuzz_store(seed: u64, mode: u64) !std::IoError {
+    let world = testing::World.new(seed)
+    let io: std::Io = world.io()
+    var writer: Plain = try plain(io)
+    var old = Batch{ .. }
+    old->add(0, 97)
+    old->add(1, 97)
+    old->add(2, random::below(u32(8192), io))
+    testing::expect(old.put(mut writer, io).error == null)
+    testing::expect(old.get(mut writer, 0, io) == 3)
+    (own writer).close(io)
+    try damage(mode, io)
+    var s: Plain = try plain(io)
+    let hits: usize = old.get(mut s, usize(core::MAX_VALUE), io)
+    if mode < 9 {
+        testing::expect(hits == 0)
+    } else if mode == 19 || mode == 22 {
+        testing::expect(hits == 2)
+    }
+    var fresh = Batch{ .. }
+    fresh->add(3, random::below(u32(512), io))
+    testing::expect(fresh.put(mut s, io).error == null)
+    testing::expect(fresh.get(mut s, 0, io) == 1)
+    (own s).close(io)
+    var reader: Plain = try plain(io)
+    testing::expect(fresh.get(mut reader, 0, io) == 1)
+    old.get(mut reader, usize(core::MAX_VALUE), io)
+    (own reader).close(io)
+}
+
+test "fuzz: arbitrary store files lose hits but a new put still works" (sim: testing::World) {
+    for i in 0..<u64(2048) {
+        try fuzz_store(random::seed(sim.io()), i % 30)
+    }
+}
+
+test "a promotion cannot give corrupt bytes a fresh checksum" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try prime(true, io)
+    var s: Plain = try plain(io)
+    var hot = Batch{ .. }
+    hot->add(0, 97)
+    testing::expect(hot.get(mut s, 0, io) == 1)
+    // Damage the candidate *after* the hit, through the same inode the handle cached.
+    var f = try fs::RandomAccessFile.open("${DIR}/seg.2", fs::IfMissing.Fail, io)
+    try f->write_at(u64(core::HEADER_LEN), [0], io)
+    var cold = Batch{ .. }
+    cold->add(42, 97)
+    try cold.put(mut s, io)
+    testing::expect(hot.get(mut s, 0, io) == 0)
+    testing::expect(s.stats().promoted == 0)
+    testing::expect(cold.get(mut s, 0, io) == 1)
+    (own s).close(io)
+}
+
+test "a verifying record beyond the manifest window must miss" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try prime(false, io)
+    let old: List<u8> = try read_from("${DIR}/manifest", 0, io)
+    var writer: Plain = try plain(io)
+    var roll = Batch{ .. }
+    roll->add(1, ROLL)
+    try roll.put(mut writer, io)
+    var future = Batch{ .. }
+    future->add(2, 97)
+    try future.put(mut writer, io)
+    testing::expect(future.get(mut writer, 0, io) == 1)
+    (own writer).close(io)
+    // A stale manifest with both the slot and the whole newer segment still present.
+    try write_file("${DIR}/manifest", old, io)
+    var s: Plain = try plain(io)
+    testing::expect(future.get(mut s, 0, io) == 0)
+    try future.put(mut s, io)
+    testing::expect(future.get(mut s, 0, io) == 1)
+    (own s).close(io)
+}
+
+test "an epoch change releases old files; a stale segment under the new name misses" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var reader: Plain = try plain(io)
+    var old = Batch{ .. }
+    old->add(41, 97)
+    try old.put(mut reader, io)
+    testing::expect(old.get(mut reader, 0, io) == 1)
+    let stale: List<u8> = try read_from("${DIR}/seg.1", 0, io)
+    try write_file("${DIR}/manifest", "garbage", io)
+    var writer: Plain = try plain(io)
+    var b = Batch{ .. }
+    b->add(42, 97)
+    try b.put(mut writer, io)
+    (own writer).close(io)
+    try time::sleep(51ms, io)
+    testing::expect(b.get(mut reader, 0, io) == 1)
+    testing::expect(old.get(mut reader, 0, io) == 0)
+    (own reader).close(io)
+    try write_file("${DIR}/seg.1", stale, io)
+    var s: Plain = try plain(io)
+    testing::expect(b.get(mut s, 0, io) == 0)
+    try b.put(mut s, io)
+    testing::expect(b.get(mut s, 0, io) == 1)
+    (own s).close(io)
+}

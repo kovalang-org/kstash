@@ -637,6 +637,14 @@ struct Handle {
     since: u64,
 }
 
+// What a store does within one lock hold: whether it read the manifest yet (I6), and
+// the handles it opened on an index to write slots and to fill a replacement (I15).
+struct StoreHold {
+    refreshed: bool = false,
+    index: ?u32 = null,
+    filling: ?u32 = null,
+}
+
 // Wraps `D`: mutations are journaled before they reach `D` (syncs after success); a file a remove or a rename's
 // replace takes away is first copied to `/plj/dead/`. Mutations need the writer lock (I5): one
 // without it panics. `dir` is the directory `D`'s names live in. Assumes every kstash name in
@@ -650,6 +658,8 @@ pub struct PowerLossDisk<D: core::Disk> implements core::Disk {
     locked: bool,
     calls: Map<Op, u64>,
     mutations: u64,
+    // Only store tests opt in: the journal has no reads, handle ids or lock boundaries.
+    watch: ?StoreHold = null,
     // A mutation returned `Cancelled`: the process is being killed (a simulated kill lets it run
     // on, its calls failing). Every later mutation fails so, as none would reach the disk.
     dead: bool,
@@ -666,6 +676,7 @@ pub fn PowerLossDisk<D>.open(inner: own D, dir: String, io: std::Io) PowerLossDi
         calls: Map<Op, u64>.new(),
         mutations: 0,
         dead: false,
+        ..
     }
 }
 
@@ -699,6 +710,9 @@ fn (d: mut PowerLossDisk<D>)->fault(op: Op) ?std::IoError {
 fn (d: PowerLossDisk<D>).require_lock(op: Op) {
     if !d.locked {
         panic("PowerLossDisk: ${op.text()} without the writer lock (I5)")
+    }
+    if d.watch != null && !d.watch.refreshed {
+        panic("${op.text()} before manifest refresh in this hold (I6)")
     }
 }
 
@@ -868,6 +882,9 @@ fn (d: mut PowerLossDisk<D>)->open_read(
     }
     try d->before_open(io)
     let f: ?core::File = try d.inner->open_read(name, limit, io)
+    if d.locked && d.watch != null && name == core::Name.Manifest && f == null {
+        d.watch.refreshed = true
+    }
     if f != null {
         try d->opened(f, name.text(), io)
     }
@@ -884,7 +901,17 @@ fn (d: mut PowerLossDisk<D>)->read_at(
     if e != null {
         return e
     }
-    return try d.inner->read_at(f, off, mut buf, io)
+    let got: bool = try d.inner->read_at(f, off, mut buf, io)
+    if d.locked && d.watch != null {
+        let name: String = d.handles.at(f.id).name
+        if name == "manifest" && got && off == 0 && buf.len() == core::MANIFEST_LEN {
+            d.watch.refreshed = true
+        }
+        if name.starts_with("index.") && d.watch.index != f.id {
+            panic("locked slot read through another handle (I15)")
+        }
+    }
+    return got
 }
 
 fn (d: mut PowerLossDisk<D>)->size(f: core::File, io: std::Io) u64!std::IoError {
@@ -892,7 +919,16 @@ fn (d: mut PowerLossDisk<D>)->size(f: core::File, io: std::Io) u64!std::IoError 
     if e != null {
         return e
     }
-    return try d.inner->size(f, io)
+    let n: u64 = try d.inner->size(f, io)
+    if (
+        d.locked
+        && d.watch != null
+        && d.handles.at(f.id).name == "manifest"
+        && n != u64(core::MANIFEST_LEN)
+    ) {
+        d.watch.refreshed = true
+    }
+    return n
 }
 
 fn (d: mut PowerLossDisk<D>)->open_write(name: core::Name, io: std::Io) core::File!std::IoError {
@@ -902,6 +938,9 @@ fn (d: mut PowerLossDisk<D>)->open_write(name: core::Name, io: std::Io) core::Fi
     }
     try d->before_open(io)
     let f: core::File = try d.inner->open_write(name, io)
+    if d.locked && d.watch != null && name.text().starts_with("index.") {
+        d.watch.index = f.id
+    }
     try d->opened(f, name.text(), io)
     return f
 }
@@ -1003,6 +1042,9 @@ fn (d: mut PowerLossDisk<D>)->do_create(name: core::Name, io: std::Io) core::Fil
         return f.error
     }
     try Op.Create.must(d->opened(f, text, io).error)
+    if d.watch != null && text.starts_with("index.") {
+        d.watch.filling = f.id
+    }
     return f
 }
 
@@ -1017,6 +1059,14 @@ fn (d: mut PowerLossDisk<D>)->do_write_at(
         return e
     }
     d.require_lock(Op.WriteAt)
+    if (
+        d.watch != null
+        && d.handles.at(f.id).name.starts_with("index.")
+        && d.watch.index != f.id
+        && d.watch.filling != f.id
+    ) {
+        panic("slot write through another handle (I15)")
+    }
     if bytes.len() == 0 {
         return try d.inner->write_at(f, off, bytes, io)
     }
@@ -1165,6 +1215,9 @@ fn (d: mut PowerLossDisk<D>)->do_lock_writer(
 
 fn (d: mut PowerLossDisk<D>)->unlock_writer(io: std::Io) {
     d.locked = false
+    if d.watch != null {
+        d.watch = StoreHold{ .. }
+    }
     d.inner->unlock_writer(io)
 }
 

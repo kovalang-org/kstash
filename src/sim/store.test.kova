@@ -1,0 +1,616 @@
+// Whole-store simulation (§16.3). Processes share only the simulated disk. In particular,
+// nobody tells a reader which writes finished or survived: a key determines *all* its bytes.
+import std
+import std::env
+import std::fs
+import std::math
+import std::process
+import std::random
+import std::stderr
+import std::testing
+import std::time
+import kstash::core
+import kstash::fsdisk
+
+type Cache = core::Store<Pld>
+
+type Plain = core::Store<fsdisk::FsDisk>
+
+const DIR: String = "/store/v1"
+const PROGRAM: String = "/work/cache"
+const BUDGET: u64 = core::MIN_BUDGET
+const ROLL: u32 = 65536
+
+fn cache(seal: bool, io: std::Io) Cache!std::IoError {
+    let opts = core::Options{ budget: BUDGET, sync_seal: seal, .. }
+    var disk: Pld = try open_disk(DIR, io)
+    disk.watch = StoreHold{ .. }
+    let s: Cache!core::OpenError = Cache.open(own disk, opts, io)
+    if s.error != null {
+        panic("bad test options")
+    }
+    return s
+}
+
+// Encode both the id and the length in the key. Nonzero bodies expose holes, even far
+// from the header; the first 32 bytes distinguish even keys with the same fill byte.
+fn key(id: u64, len: u32) [32]u8 {
+    var k: [32]u8 = [32]u8.filled(0)
+    k[..<8] = u64.to_little_endian(id)
+    k[8..<12] = u32.to_little_endian(len)
+    k[16..<24] = u64.to_little_endian(core::fmix64(id))
+    k[24..] = u64.to_little_endian(core::fmix64(u64(len)))
+    return k
+}
+
+fn value(k: []u8) List<u8> {
+    let n: usize = usize(u32.from_little_endian(k[8..<12]))
+    var v: List<u8> = filled(n, k[16] | 1)
+    for i in 0..<math::min(n, usize(32)) {
+        v[i] = k[i] ^ 0xa5
+    }
+    return v
+}
+
+struct Batch {
+    keys: List<u8> = List<u8>.new(),
+    values: List<u8> = List<u8>.new(),
+    lens: List<u32> = List<u32>.new(),
+}
+
+fn (b: mut Batch)->add(id: u64, len: u32) {
+    let k: [32]u8 = key(id, len)
+    b.keys->append(k)
+    b.values->append(value(k))
+    b.lens->push(len)
+}
+
+fn (b: Batch).put<D: core::Disk>(s: mut core::Store<D>, io: std::Io) !core::PutError {
+    try s->put_many(b.keys, b.values, b.lens, io)
+}
+
+// Check length as well as the packed bytes, including on partial-hit batches. In fuzz
+// cases leave room for even a bogus slot length, so a short answer can't hide a bug.
+fn (b: Batch).get<D: core::Disk>(s: mut core::Store<D>, spare: usize, io: std::Io) usize {
+    var out: List<u8> = filled(b.values.len() + spare, 0)
+    var lens: List<u32> = List<u32>.filled(b.lens.len(), 0)
+    let n: usize!core::ArgumentError = s->get_many(b.keys, mut out, mut lens, io)
+    if n.error != null {
+        panic("bad test batch")
+    }
+    testing::expect(n == lens.len())
+    var at: usize = 0
+    var want: usize = 0
+    var hits: usize = 0
+    for i, len in lens {
+        let end: usize = want + usize(b.lens[i])
+        if len != core::MISS {
+            testing::expect(len == b.lens[i])
+            testing::expect(out[at..<(at + usize(len))] == b.values[want..<end])
+            at += usize(len)
+            hits += 1
+        }
+        want = end
+    }
+    return hits
+}
+
+fn script(seed: u64, writer: u64, turn: u64) Batch {
+    var rng = random::PredictableGenerator.new(seed +% (writer * 100 + turn))
+    var b = Batch{ .. }
+    b->add(0, 97)
+    for _ in 0..<3 {
+        let shared: u64 = 1 + rng->below(u64(6))
+        b->add(shared, u32(shared * 201))
+    }
+    let private_id: u64 = writer * 100 + turn
+    b->add(private_id, rng->below(u32(4096)))
+    if seed % 4 == 0 && writer == 2 && turn == 0 {
+        for i in 0..<u64(220) {
+            b->add(3000 + i, 32)
+        }
+    }
+    // Both writers can roll. Vary whether a second seal races the first one.
+    if (turn == 0 && (seed +% writer) % 2 == 0) || (turn == 1 && seed % 8 < 4) {
+        b->add(private_id, ROLL)
+    }
+    return b
+}
+
+fn plain(io: std::Io) Plain!std::IoError {
+    let s: Plain!core::OpenError = Plain.open(
+        try fsdisk::FsDisk.open("/store", io),
+        core::Options{ budget: BUDGET, .. },
+        io,
+    )
+    if s.error != null {
+        panic("bad test options")
+    }
+    return s
+}
+
+// A durable starting image (PowerLossDisk binds existing files at their current
+// sizes). Dense: 14 sealed segments and just below the rebuild threshold; one more
+// publish can evict gen 1, promote key 0 from gen 2, and rebuild, all in one hold.
+fn prime(dense: bool, io: std::Io) !std::IoError {
+    var s: Plain = try plain(io)
+    var b = Batch{ .. }
+    if dense {
+        b->add(500, ROLL)
+    }
+    b->add(0, 97)
+    if dense {
+        for i in 1..<u64(12) {
+            b->add(500 + i, ROLL)
+        }
+        for i in 0..<u64(1400) {
+            b->add(1000 + i, 32)
+        }
+        b->add(512, 24000)
+    }
+    testing::expect(b.put(mut s, io).error == null)
+    if dense {
+        testing::expect(s.stats().rolls == 14 && s.stats().rebuilds == 0)
+    }
+    (own s).close(io)
+}
+
+fn run_cache(args: []String, io: std::Io) u8!std::IoError {
+    let seed: u64 = u64.parse(args[1]) ?? 0
+    let role: u64 = u64.parse(args[2]) ?? 0
+    var s: Cache = try cache(seed % 5 < 2, io)
+    if role == 0 {
+        // One open throughout. Read both writers' keys with stale and refreshed views.
+        for i in 0..<u64(8) {
+            script(seed, 1 + i % 2, (i / 2) % 2).get(mut s, 0, io)
+            if i == 5 {
+                try time::sleep(51ms, io)
+            }
+        }
+    } else {
+        for i in 0..<u64(4) {
+            let b: Batch = script(seed, role, i)
+            b.get(mut s, 0, io)
+            let result: !core::PutError = b.put(mut s, io)
+            if result.error != null {
+                match result.error {
+                    core::PutError.Io => {
+                        if result.error.cause == std::IoError.Cancelled {
+                            return 1
+                        }
+                        testing::expect(seed % 3 != 0 && CAUSES.contains(result.error.cause))
+                    }
+                    _ => panic("unexpected put error")
+                }
+            }
+            b.get(mut s, 0, io)
+            if role == 2 && i == 1 {
+                break
+            }
+        }
+        if role == 1 {
+            try time::sleep(1h, io)
+        }
+    }
+    (own s).close(io)
+    return 0
+}
+
+fn start_cache(seed: u64, role: u64, io: std::Io) process::Child!std::IoError {
+    return try process::Child.open(
+        process::Command.new(PROGRAM, ["${seed}", "${role}"]),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+}
+
+fn root(io: std::Io) ?core::Manifest!std::IoError {
+    let bytes: ?List<u8> = try contents(DIR, core::Name.Manifest, io)
+    if bytes == null {
+        return null
+    }
+    let m: ?core::Manifest = core::Manifest.decode(bytes)
+    testing::expect(m != null)
+    return m
+}
+
+// At quiescence every slot (including a dead one, even after sector loss) must still
+// be within its probe. The index can't lose its size. Only demand a clean directory
+// after a completed roll: kills and power cuts may leave or resurrect orphans.
+fn inspect(m: core::Manifest, swept: bool, io: std::Io) !std::IoError {
+    let bytes: List<u8> = try read_from("${DIR}/index.${m.index_id}", 0, io)
+    testing::expect(u64(bytes.len()) == core::index_bytes(m.log2_slots))
+    for i in 0..<(bytes.len() / 16) {
+        let fp: u64 = u64.from_little_endian(bytes[(16 * i)..<(16 * i + 8)])
+        if fp != 0 {
+            let home: u64 = fp & (m.slots() - 1)
+            testing::expect(u64(i) >= home && u64(i) - home < core::MAX_PROBE)
+        }
+    }
+    var total: u64 = u64(bytes.len() + core::MANIFEST_LEN)
+    var disk = try fsdisk::FsDisk.open("/store", io)
+    for name in try disk->list(io) {
+        match name {
+            core::Name.Segment => {
+                if name.gen >= m.oldest && name.gen <= m.active {
+                    let st: ?fs::Stat = try fs::stat(disk.path(name), io)
+                    if st == null {
+                        panic("listed segment missing")
+                    }
+                    total += st.size
+                } else {
+                    testing::expect(!swept)
+                }
+            }
+            core::Name.Index => testing::expect(!swept || name.id == m.index_id)
+            core::Name.ManifestTmp => testing::expect(!swept)
+            core::Name.Manifest => {}
+        }
+    }
+    if swept {
+        testing::expect(try exists("${DIR}/write.lock", io))
+        testing::expect(try exists("${DIR}/seg.${m.active}", io))
+    }
+    testing::expect(m.budget == BUDGET)
+    testing::expect(total <= m.budget + core::record_size(ROLL))
+}
+
+// Independently predict §11's allowed roots from the switch and directory barriers,
+// not from the files power_loss leaves. The journal may end *inside* the last call.
+struct Roots {
+    durable: ?core::Manifest,
+    latest: ?core::Manifest,
+}
+
+// Crash-free file ordering is stronger than the post-power-loss oracle: every
+// live slot written to the published index must already have its record (I7).
+fn (model: Model).check_write(
+    m: ?core::Manifest,
+    file: u64,
+    off: u64,
+    bytes: []u8,
+    first: u64,
+    appended: mut Map<u64, u64>,
+) {
+    let name: String = model.homes.at(file)
+    if name.starts_with("seg.") {
+        if m == null || name != "seg.${m.active}" {
+            panic("append outside the current view")
+        }
+        testing::expect(off == model.sizes.at(file))  // no overwrite, even after a kill
+        var at: usize = 0
+        for at < bytes.len() {
+            let rec: []u8 = bytes[at..]
+            let len: u32 = u32.from_little_endian(rec[..<4])
+            testing::expect(u32.from_little_endian(rec[4..<8]) == u32.wrap(m.active))
+            let loc: u64 = core::pack_loc(m.active, off + u64(at), len)
+            appended->put(loc, core::fingerprint(rec[16..<48]))
+            at += usize(core::record_size(len))
+        }
+        testing::expect(at == bytes.len())
+    } else if name.starts_with("index.") {
+        testing::expect(off + u64(bytes.len()) <= model.sizes.at(file))
+        if m == null || name != "index.${m.index_id}" {
+            if m == null || name != "index.${m.index_id + 1}" {
+                panic("write outside the published or replacement index")
+            }
+        }
+        for i in 0..<(bytes.len() / 16) {
+            let at: usize = i * 16
+            let loc: u64 = u64.from_little_endian(bytes[(at + 8)..<(at + 16)])
+            let g: ?u64 = m.resolve(core::loc_gen16(loc))
+            // Older sealed segments belong to the durable fixture. For every
+            // other location require the actual record, not just a large enough EOF.
+            if g != null && g >= first {
+                let fp: u64 = u64.from_little_endian(bytes[at..<(at + 8)])
+                testing::expect(appended.get(loc) == fp)
+            }
+        }
+    }
+}
+
+fn check_unlink(m: ?core::Manifest, name: String) {
+    let n: ?core::Name = core::Name.parse(name)
+    if m == null || n == null {
+        return
+    }
+    match n {
+        core::Name.Segment => testing::expect(n.gen < m.oldest || n.gen > m.active)
+        core::Name.Index => testing::expect(n.id != m.index_id)
+        core::Name.Manifest => panic("unlink of live root")
+        core::Name.ManifestTmp => {}
+    }
+}
+
+fn switches(initial: ?core::Manifest, io: std::Io) Roots!std::IoError {
+    var roots = Roots{ durable: initial, latest: initial }
+    var model = Model{ .. }
+    var synced = Set<u64>.new()
+    // Records appended in this run, by slot location, with the fingerprint a slot
+    // pointing at them must carry. Gens below `first` are the durable fixture's.
+    var appended = Map<u64, u64>.new()
+    var first: u64 = 1
+    if initial != null {
+        first = initial.active
+        // prime(false) starts with one record; prime(true)'s active is empty.
+        if first == 1 {
+            appended->put(core::pack_loc(1, 0, 97), core::fingerprint(key(0, 97)))
+        }
+    }
+    var next: ?core::Manifest = null
+    var ready: bool = false
+    let records: List<Parsed> = try journal_records(io)
+    for p in records {
+        let r: Rec = p.rec
+        match r {
+            Rec.Create => ready = false
+            Rec.Write => {
+                if model.homes.at(r.file) == "manifest.tmp" {
+                    next = core::Manifest.decode(r.bytes)
+                    testing::expect(next != null && r.off == 0)
+                } else {
+                    model.check_write(roots.latest, r.file, r.off, r.bytes, first, mut appended)
+                }
+            }
+            Rec.Bind => synced->add(r.file)
+            Rec.Sync => synced->add(r.file)
+            Rec.SyncDir => {
+                roots.durable = roots.latest
+                ready = true
+            }
+            Rec.Rename => {
+                testing::expect(ready && synced.contains(r.file))
+                if next == null {
+                    panic("switch without a manifest")
+                }
+                let index: ?u64 = model.names.get("index.${next.index_id}")
+                if index != null {
+                    testing::expect(synced.contains(index))
+                    testing::expect(model.sizes.at(index) == core::index_bytes(next.log2_slots))
+                } else {
+                    testing::expect(initial != null && initial.index_id == next.index_id)
+                }
+                if roots.latest == null || roots.latest.epoch != next.epoch {
+                    // A wipe: gens start again at 1 and nothing old is live.
+                    appended->clear()
+                    first = 1
+                }
+                roots.latest = next
+                next = null
+            }
+            Rec.Remove => {
+                check_unlink(roots.durable, r.name)
+                check_unlink(roots.latest, r.name)
+            }
+            _ => {}
+        }
+        model->apply(r, p.start)
+    }
+    return roots
+}
+
+fn recover(s: mut Cache, io: std::Io) !std::IoError {
+    var b = Batch{ .. }
+    b->add(99999, ROLL)
+    if b.put(mut s, io).error != null {
+        panic("post-crash put failed")
+    }
+    testing::expect(s.stats().rolls > 0)
+    testing::expect(b.get(mut s, 0, io) == 1)
+    let m: ?core::Manifest = try root(io)
+    if m == null {
+        panic("no root after recovery")
+    }
+    try inspect(m, true, io)
+}
+
+fn race(seed: u64) !std::IoError {
+    let sim = testing::World.new(seed)
+    let io: std::Io = sim.io()
+    sim.set_program(PROGRAM, run_cache)
+    var rng = random::PredictableGenerator.new(seed)
+    if seed % 3 != 1 || seed % 4 == 0 {
+        try prime(seed % 4 == 0, io)
+    }
+    let initial: ?core::Manifest = try root(io)
+    var config = Config{ .. }
+    if rng->below(u64(4)) == 0 {
+        config.sector = 512
+    }
+    let ops: [13]Op = [
+        Op.OpenRead,
+        Op.ReadAt,
+        Op.OpenWrite,
+        Op.Size,
+        Op.Create,
+        Op.WriteAt,
+        Op.Sync,
+        Op.SyncDir,
+        Op.Rename,
+        Op.LockWriter,
+        Op.List,
+        Op.Grow,
+        Op.Remove,
+    ]
+    if seed % 3 != 0 {
+        let op: Op = ops[rng->below(ops.len())]
+        var nth: u64 = 1
+        if op != Op.Grow && op != Op.List && op != Op.Remove && op != Op.Rename {
+            nth += rng->below(u64(3))
+        }
+        config.faults->push(Fault{ op: op, nth: nth, cause: CAUSES[rng->below(CAUSES.len())], .. })
+    }
+    try config.save(io)
+    var victim: process::Child = try start_cache(seed, 1, io)
+    var writer: process::Child = try start_cache(seed, 2, io)
+    var reader: process::Child = try start_cache(seed, 0, io)
+    // Each stat gives the actors a seeded number of turns before the kill.
+    for _ in 0..<rng->below(u64(600)) {
+        try fs::stat("/", io)
+    }
+    try victim.signal(std::Signal.Kill, io)
+    testing::expect(try victim->wait(io) == process::Exit.Killed{ signal: std::Signal.Kill })
+    testing::expect(try writer->wait(io) == process::Exit.Exited{ code: 0 })
+    testing::expect(try reader->wait(io) == process::Exit.Exited{ code: 0 })
+    try Config{ sector: config.sector, .. }.save(io)
+    try cut_and_check(initial, rng->next_u64(), io)
+    var s: Cache = try cache(false, io)
+    for i in 0..<u64(4) {
+        script(seed, 1, i).get(mut s, 0, io)
+        script(seed, 2, i).get(mut s, 0, io)
+    }
+    try recover(mut s, io)
+    (own s).close(io)
+}
+
+fn cut_and_check(initial: ?core::Manifest, seed: u64, io: std::Io) !std::IoError {
+    let roots: Roots = try switches(initial, io)
+    let before: ?core::Manifest = try root(io)
+    testing::expect(before == roots.durable || before == roots.latest)
+    if before != null {
+        try inspect(before, false, io)
+    }
+    try power_loss(DIR, seed, io)
+    let m: ?core::Manifest = try root(io)
+    testing::expect(m == roots.durable || m == roots.latest)
+    if m != null {
+        try inspect(m, false, io)
+    }
+}
+
+// KSTASH_SIM_SEEDS=10000 nice -n 10 tools/kova test --release src/sim --name='writers, stale reader, kill and power loss'
+// Replay one failure with KSTASH_SIM_START=<seed> KSTASH_SIM_SEEDS=1.
+test "writers, stale reader, kill and power loss" (io: std::Io) {
+    let first: u64 = u64.parse(env::get("KSTASH_SIM_START", io) ?? "0") ?? 0
+    let count: u64 = u64.parse(env::get("KSTASH_SIM_SEEDS", io) ?? "6") ?? 0
+    testing::expect(count > 0)
+    for seed in first..<(first + count) {
+        stderr::print("seed ${seed}\n", io)
+        try race(seed)
+    }
+}
+
+// Run the very same publish to completion once to count its mutations (including
+// syncs and removes of leftovers), then kill at each one. No hardcoded step numbers.
+fn publish_once(args: []String, io: std::Io) u8!std::IoError {
+    var s: Cache = try cache(true, io)
+    let b: Batch = script(0, 2, 0)
+    b.get(mut s, 0, io)
+    if b.put(mut s, io).error != null {
+        return 1
+    }
+    let stats: core::Stats = s.stats()
+    testing::expect(stats.dropped == 0)
+    if args[2] == "maintain" {
+        testing::expect(stats.rolls > 0 && stats.evicted > 0)
+        testing::expect(stats.promoted > 0 && stats.rebuilds > 0)
+    } else {
+        testing::expect(stats.wipes == 1)
+    }
+    (own s).close(io)
+    return 0
+}
+
+fn (b: Batch).read_crash(io: std::Io) !std::IoError {
+    var reader: Cache = try cache(false, io)
+    b.get(mut reader, 0, io)
+}
+
+fn interrupted(step: String, pause: u64) u64!std::IoError {
+    let sim = testing::World.new(pause)
+    sim.set_program("/work/actor", publish_once)
+    let io: std::Io = sim.io()
+    try prime(step == "maintain", io)
+    if step == "create" {
+        // No root, but old files to remove (§10.6).
+        try fs::remove("${DIR}/manifest", io)
+    }
+    let initial: ?core::Manifest = try root(io)
+    if step == "maintain" {
+        // Force replacement as well as sweep of crash leftovers (§10.4, §10.7).
+        try write_file("${DIR}/seg.16", "old", io)
+        try write_file("${DIR}/seg.17", "old", io)
+        try write_file("${DIR}/index.2", "old", io)
+        try write_file("${DIR}/manifest.tmp", "old", io)
+    }
+    if pause == 0 {
+        var child: process::Child = try spawn_actor(DIR, step, io)
+        testing::expect(try child->wait(io) == process::Exit.Exited{ code: 0 })
+        var count: u64 = 0
+        for p in try journal_records(io) {
+            match p.rec {
+                Rec.Begin, Rec.Bind, Rec.Base => {}
+                _ => count += 1
+            }
+        }
+        return count
+    }
+    try killed_at(DIR, step, pause, io)
+    // Read the actual crash image before even the next writer's redo. Drop the
+    // handle without a close publish: no repair may mask damage before power_loss.
+    let b: Batch = script(0, 2, 0)
+    try b.read_crash(io)
+    try cut_and_check(initial, pause, io)
+    var after: Cache = try cache(false, io)
+    b.get(mut after, 0, io)
+    try recover(mut after, io)
+    (own after).close(io)
+    return 0
+}
+
+test "kill at every mutation of create, append, roll, promotion, sweep and rebuild" {
+    for step in ["create", "maintain"] {
+        let n: u64 = try interrupted(step, 0)
+        testing::expect(n > 0)
+        for pause in 1..=n {
+            try interrupted(step, pause)
+        }
+    }
+}
+
+test "an all-hit build including close leaves no journal on a small store" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try prime(false, io)
+    var b = Batch{ .. }
+    b->add(0, 97)
+    var s: Cache = try cache(false, io)
+    testing::expect(b.get(mut s, 0, io) == 1)
+    try b.put(mut s, io)
+    testing::expect(s.stats().bytes_written == 0)
+    (own s).close(io)
+    testing::expect((try journal_records(io)).len() == 0)
+}
+
+test "a reader refreshes across eviction, promotion and index replacement (I16)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try prime(true, io)
+    let initial: ?core::Manifest = try root(io)
+    var reader: Cache = try cache(false, io)
+    let b: Batch = script(0, 2, 0)
+    testing::expect(b.get(mut reader, 0, io) == 1)
+    sim.set_program("/work/actor", publish_once)
+    var child: process::Child = try spawn_actor(DIR, "maintain", io)
+    testing::expect(try child->wait(io) == process::Exit.Exited{ code: 0 })
+    b.get(mut reader, 0, io)
+    try time::sleep(51ms, io)
+    testing::expect(b.get(mut reader, 0, io) == b.lens.len())
+    (own reader).close(io)
+    var fresh: Cache = try cache(false, io)
+    testing::expect(b.get(mut fresh, 0, io) == b.lens.len())
+    (own fresh).close(io)
+
+    // The rebuilt index and the segment of the new puts were both synced. Only
+    // the promotion into the new active segment may disappear in this cut (§11).
+    try cut_and_check(initial, 0, io)
+    var after: Cache = try cache(false, io)
+    testing::expect(b.get(mut after, 0, io) >= b.lens.len() - 1)
+    var sealed = Batch{ .. }
+    sealed->add(200, ROLL)
+    testing::expect(sealed.get(mut after, 0, io) == 1)
+    try recover(mut after, io)
+    (own after).close(io)
+}
