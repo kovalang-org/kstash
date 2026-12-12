@@ -1,0 +1,500 @@
+// A disk in memory for the core's unit tests: files are byte lists, a name points at a file, and a
+// removed or replaced file stays readable through the handles open on it (as POSIX keeps an
+// unlinked inode). It logs every mutation in order, counts every call, and fails the calls a test
+// asks it to.
+
+import std
+import std::testing
+
+enum Call implements std::Equality, std::Hash {
+    OpenRead,
+    ReadAt,
+    LockedReadAt,
+    Size,
+    OpenWrite,
+    Create,
+    WriteAt,
+    Grow,
+    Sync,
+    SyncDir,
+    Rename,
+    Remove,
+    ListNames,
+    Lock,
+    // Not a disk call: a test changed a file behind the store's back (`poke`, `put_file`, `drop_file`). Logged
+    // so `check_log` knows the store's files are no longer only its own doing.
+    Outside,
+}
+
+// Calls that change the directory or a file: after a kill (`kill_at`), none of them happens.
+fn (c: Call).mutates() bool {
+    match c {
+        Call.Create, Call.WriteAt, Call.Grow, Call.Sync, Call.SyncDir, Call.Rename, Call.Remove => {
+            return true
+        }
+        _ => return false
+    }
+}
+
+// The `skip + 1`-th call of `call` from now fails with `cause`; every later one too if `sticky`.
+struct Fault {
+    call: Call,
+    skip: u64,
+    cause: std::IoError,
+    sticky: bool,
+}
+
+// One mutation: what it did, to which file (`node`) under which name.
+struct Op {
+    call: Call,
+    node: usize,
+    name: String,
+    off: u64 = 0,
+    len: u64 = 0,
+    // A rename's target, and the renamed file's bytes then.
+    to: String = "",
+    bytes: List<u8> = List<u8>.new(),
+}
+
+struct Handle {
+    node: usize,
+    name: String,
+    limit: u64,
+    writable: bool,
+}
+
+struct MemDisk implements Disk {
+    // File contents, by file number; a file is never freed.
+    files: List<List<u8>>,
+    names: Map<String, usize>,
+    handles: Map<u32, Handle>,
+    next_handle: u32,
+    locked: bool,
+    // Another process holds the writer lock: `lock_writer` times out.
+    other_locked: bool,
+    faults: List<Fault>,
+    calls: Map<Call, u64>,
+    log: List<Op>,
+    // Bytes `read_at` copied out of index files.
+    index_read: u64,
+    // Mutating calls so far; once `kill_at` of them happened, every later one fails: a writer killed there.
+    mutations: u64,
+    kill_at: u64,
+}
+
+fn MemDisk.new() MemDisk {
+    return MemDisk{
+        files: List<List<u8>>.new(),
+        names: Map<String, usize>.new(),
+        handles: Map<u32, Handle>.new(),
+        next_handle: 1,
+        locked: false,
+        other_locked: false,
+        faults: List<Fault>.new(),
+        calls: Map<Call, u64>.new(),
+        log: List<Op>.new(),
+        index_read: 0,
+        mutations: 0,
+        kill_at: u64.MAX,
+    }
+}
+
+// ---- test controls ----
+
+fn (d: mut MemDisk)->fail(call: Call, skip: u64, cause: std::IoError, sticky: bool) {
+    d.faults->push(Fault{ call: call, skip: skip, cause: cause, sticky: sticky })
+}
+
+fn (d: MemDisk).count(call: Call) u64 {
+    return d.calls.get(call) ?? 0
+}
+
+fn (d: MemDisk).total_calls() u64 {
+    var n: u64 = 0
+    for v in d.calls.values() {
+        n += v
+    }
+    return n
+}
+
+fn (d: MemDisk).exists(name: Name) bool {
+    return d.names.contains(name.text())
+}
+
+// The bytes a name holds now, or null.
+fn (d: MemDisk).bytes(name: Name) ?List<u8> {
+    let node: ?usize = d.names.get(name.text())
+    if node == null {
+        return null
+    }
+    return d.files[node].clone()
+}
+
+// Puts `bytes` under `name` as a fresh file, as another program would.
+fn (d: mut MemDisk)->put_file(name: Name, bytes: []u8) {
+    d->put_raw(name.text(), bytes)
+}
+
+// Puts a file under any name, kstash's or not (`list` returns only kstash's).
+fn (d: mut MemDisk)->put_raw(name: String, bytes: []u8) {
+    d.files->push(bytes.clone())
+    d.names->put(name.clone(), d.files.len() - 1)
+    d.log->push(Op{ call: Call.Outside, node: d.files.len() - 1, name: name.clone(), .. })
+}
+
+// Overwrites part of the file a name holds, in place.
+fn (d: mut MemDisk)->poke(name: Name, off: u64, bytes: []u8) {
+    let node: ?usize = d.names.get(name.text())
+    if node == null {
+        panic("poke: no such file")
+    }
+    let end: usize = usize(off) + bytes.len()
+    if d.files[node].len() < end {
+        for _ in d.files[node].len()..<end {
+            d.files[node]->push(0)
+        }
+    }
+    d.files[node][usize(off)..<end] = bytes
+    d.log->push(
+        Op{
+            call: Call.Outside,
+            node: node,
+            name: name.text(),
+            off: off,
+            len: u64(bytes.len()),
+            ..
+        },
+    )
+}
+
+fn (d: mut MemDisk)->drop_file(name: Name) {
+    let node: ?usize = d.names->remove(name.text())
+    if node != null {
+        d.log->push(Op{ call: Call.Outside, node: node, name: name.text(), .. })
+    }
+}
+
+fn (d: MemDisk).list_text() List<String> {
+    var out = List<String>.new()
+    for e in d.names.entries() {
+        out->push(e.key.clone())
+    }
+    out->sort()
+    return out
+}
+
+// ---- the interface ----
+
+fn (d: mut MemDisk)->enter(call: Call) ?std::IoError {
+    let n: ?mut u64 = mut d.calls->get(call)
+    if n == null {
+        d.calls->put(call, 1)
+    } else {
+        n.* += 1
+    }
+    if call.mutates() {
+        d.mutations += 1
+        if d.mutations > d.kill_at {
+            return std::IoError.Device
+        }
+    }
+    for i in 0..<d.faults.len() {
+        if d.faults[i].call == call {
+            if d.faults[i].skip > 0 {
+                d.faults[i].skip -= 1
+            } else {
+                let cause: std::IoError = d.faults[i].cause
+                if !d.faults[i].sticky {
+                    d.faults->remove_at(i)
+                }
+                return cause
+            }
+        }
+    }
+    return null
+}
+
+fn (d: mut MemDisk)->handle(node: usize, name: own String, limit: u64, writable: bool) File {
+    let id: u32 = d.next_handle
+    d.next_handle += 1
+    d.handles->put(id, Handle{ node: node, name: own name, limit: limit, writable: writable })
+    return File{ id: id }
+}
+
+fn (d: mut MemDisk)->new_file(name: Name) usize {
+    d.files->push(List<u8>.new())
+    let node: usize = d.files.len() - 1
+    d.names->put(name.text(), node)
+    return node
+}
+
+fn (d: mut MemDisk)->open_read(name: Name, limit: u64, _: std::Io) ?File!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.OpenRead)
+    if failed != null {
+        return failed
+    }
+    let node: ?usize = d.names.get(name.text())
+    if node == null {
+        return null
+    }
+    return d->handle(node, name.text(), limit, false)
+}
+
+fn (d: mut MemDisk)->read_at(f: File, off: u64, buf: mut []u8, _: std::Io) bool!std::IoError {
+    let call: Call
+    if d.locked {
+        call = Call.LockedReadAt
+    } else {
+        call = Call.ReadAt
+    }
+    let failed: ?std::IoError = d->enter(call)
+    if failed != null {
+        return failed
+    }
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null {
+        return std::IoError.NotOpen
+    }
+    if buf.len() == 0 {
+        return off <= h.limit
+    }
+    let end: ?u64 = math_add(off, u64(buf.len()))
+    if end == null || end > h.limit || end > u64(d.files[h.node].len()) {
+        return false
+    }
+    buf[..] = d.files[h.node][usize(off)..<usize(end)]
+    if h.name.starts_with("index.") {
+        // The writer uses only the index it opened under the lock (I15).
+        testing::expect(!d.locked || h.writable)
+        d.index_read += u64(buf.len())
+    }
+    return true
+}
+
+fn math_add(a: u64, b: u64) ?u64 {
+    if a > u64.MAX - b {
+        return null
+    }
+    return a + b
+}
+
+fn (d: mut MemDisk)->size(f: File, _: std::Io) u64!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Size)
+    if failed != null {
+        return failed
+    }
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null {
+        return std::IoError.NotOpen
+    }
+    return u64(d.files[h.node].len())
+}
+
+fn (d: mut MemDisk)->open_write(name: Name, _: std::Io) File!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.OpenWrite)
+    if failed != null {
+        return failed
+    }
+    let node: ?usize = d.names.get(name.text())
+    if node == null {
+        return std::IoError.NotFound
+    }
+    return d->handle(node, name.text(), u64.MAX, true)
+}
+
+fn (d: mut MemDisk)->create(name: Name, _: std::Io) File!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Create)
+    if failed != null {
+        return failed
+    }
+    let leftover: ?usize = d.names.get(name.text())
+    if leftover != null {
+        d.log->push(Op{ call: Call.Remove, node: leftover, name: name.text(), .. })
+    }
+    let node: usize = d->new_file(name)
+    d.log->push(Op{ call: Call.Create, node: node, name: name.text(), .. })
+    return d->handle(node, name.text(), u64.MAX, true)
+}
+
+fn (d: mut MemDisk)->write_at(f: File, off: u64, bytes: []u8, _: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.WriteAt)
+    var n: usize = bytes.len()
+    if failed != null {
+        if d.mutations <= d.kill_at || d.mutations - d.kill_at != 1 || n < 2 {
+            return failed
+        }
+        // A kill inside a write leaves a nonempty, incomplete prefix. Seed it by the kill point.
+        n = 1 + usize(fmix64(d.kill_at) % u64(n - 1))
+    }
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null || !h.writable {
+        return std::IoError.NotOpen
+    }
+    let node: usize = h.node
+    d.log->push(
+        Op{ call: Call.WriteAt, node: node, name: h.name.clone(), off: off, len: u64(n), .. },
+    )
+    let end: usize = usize(off) + n
+    if usize(off) == d.files[node].len() {
+        d.files[node]->append(bytes[..<n])
+    } else {
+        for d.files[node].len() < end {
+            d.files[node]->push(0)
+        }
+        d.files[node][usize(off)..<end] = bytes[..<n]
+    }
+    if failed != null {
+        return failed
+    }
+}
+
+fn (d: mut MemDisk)->grow(f: File, n: u64, _: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Grow)
+    if failed != null {
+        return failed
+    }
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null || !h.writable {
+        return std::IoError.NotOpen
+    }
+    let node: usize = h.node
+    d.log->push(Op{ call: Call.Grow, node: node, name: h.name.clone(), off: 0, len: n, .. })
+    if u64(d.files[node].len()) < n {
+        d.files[node]->append(List<u8>.filled(usize(n) - d.files[node].len(), 0))
+    }
+}
+
+fn (d: mut MemDisk)->sync(f: File, _: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Sync)
+    if failed != null {
+        return failed
+    }
+    let h: ?Handle = d.handles.get(f.id)
+    if h == null {
+        return std::IoError.NotOpen
+    }
+    d.log->push(Op{ call: Call.Sync, node: h.node, name: h.name.clone(), .. })
+}
+
+fn (d: mut MemDisk)->sync_dir(_: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.SyncDir)
+    if failed != null {
+        return failed
+    }
+    d.log->push(Op{ call: Call.SyncDir, node: 0, name: "", .. })
+}
+
+fn (d: mut MemDisk)->rename(from: Name, to: Name, _: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Rename)
+    if failed != null {
+        return failed
+    }
+    let node: ?usize = d.names->remove(from.text())
+    if node == null {
+        return std::IoError.NotFound
+    }
+    d.names->put(to.text(), node)
+    d.log->push(
+        Op{
+            call: Call.Rename,
+            node: node,
+            name: from.text(),
+            to: to.text(),
+            bytes: d.files[node].clone(),
+            ..
+        },
+    )
+}
+
+fn (d: mut MemDisk)->remove(name: Name, _: std::Io) !std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Remove)
+    if failed != null {
+        return failed
+    }
+    let node: ?usize = d.names->remove(name.text())
+    if node != null {
+        d.log->push(Op{ call: Call.Remove, node: node, name: name.text(), .. })
+    }
+}
+
+fn (d: mut MemDisk)->list(_: std::Io) List<Name>!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.ListNames)
+    if failed != null {
+        return failed
+    }
+    var out = List<Name>.new()
+    for e in d.names.entries() {
+        let name: ?Name = Name.parse(e.key)
+        if name != null {
+            out->push(name)
+        }
+    }
+    return out
+}
+
+fn (d: mut MemDisk)->lock_writer(_: std::Duration, _: std::Io) bool!std::IoError {
+    let failed: ?std::IoError = d->enter(Call.Lock)
+    if failed != null {
+        return failed
+    }
+    if d.locked || d.other_locked {
+        return false
+    }
+    d.locked = true
+    return true
+}
+
+fn (d: mut MemDisk)->unlock_writer(_: std::Io) {
+    d.locked = false
+}
+
+fn (d: mut MemDisk)->close(f: File, _: std::Io) {
+    if d.handles->remove(f.id) == null {}
+}
+
+test "a removed file stays readable through an open handle" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d = MemDisk.new()
+    let w: File = try d->create(Name.Segment{ gen: 1 }, io)
+    try d->write_at(w, 0, "abc", io)
+    let r: ?File = try d->open_read(Name.Segment{ gen: 1 }, 100, io)
+    if r == null {
+        panic("expected a file")
+    }
+    try d->remove(Name.Segment{ gen: 1 }, io)
+    testing::expect(!d.exists(Name.Segment{ gen: 1 }))
+    var buf: [3]u8 = [3]u8.filled(0)
+    testing::expect(try d->read_at(r, 0, mut buf, io))
+    testing::expect(buf == [_]u8(['a', 'b', 'c']))
+    testing::expect(!(try d->read_at(r, 1, mut buf, io)))
+    testing::expect(try d->read_at(r, 100, mut buf[..<0], io))
+    testing::expect(!(try d->read_at(r, 101, mut buf[..<0], io)))
+    d->close(r, io)
+    testing::expect(d->read_at(r, 0, mut buf, io).error == std::IoError.NotOpen)
+}
+
+test "a kill during a write leaves a torn prefix and stops later mutations" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d = MemDisk.new()
+    let w: File = try d->create(Name.ManifestTmp, io)
+    d.kill_at = d.mutations
+    let bytes: [64]u8 = NO_MANIFEST.encode()
+    testing::expect(d->write_at(w, 0, bytes, io).error == std::IoError.Device)
+    testing::expect(d->write_at(w, 0, bytes, io).error == std::IoError.Device)
+    let torn: ?List<u8> = d.bytes(Name.ManifestTmp)
+    if torn == null {
+        panic("missing torn file")
+    }
+    testing::expect(torn.len() > 0 && torn.len() < bytes.len())
+    testing::expect(torn == bytes[..<torn.len()])
+}
+
+test "a fault fails the chosen call once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var d = MemDisk.new()
+    d->fail(Call.Create, 1, std::IoError.NoSpace, false)
+    testing::expect(d->create(Name.Manifest, io).error == null)
+    testing::expect(d->create(Name.Manifest, io).error == std::IoError.NoSpace)
+    testing::expect(d->create(Name.Manifest, io).error == null)
+    testing::expect(d.count(Call.Create) == 3)
+}

@@ -1,0 +1,1650 @@
+// Unit tests of the store over `MemDisk`, one or more per invariant (`DESIGN.md` §9). Oracle: a
+// key's value is a pure function of the key and its length (`test_value`); every get returns
+// exactly those bytes or a miss (`hits`).
+
+import std
+import std::math
+import std::mem
+import std::testing
+import std::time
+
+const SMALL_BUDGET: u64 = 1048576
+
+fn test_key(i: u64) [32]u8 {
+    var k: [32]u8 = [32]u8.filled(0)
+    for w in 0..<usize(4) {
+        k[(w * 8)..<(w * 8 + 8)] = u64.to_little_endian(fmix64(i *% 4 +% u64(w) +% 1))
+    }
+    return k
+}
+
+fn test_value(key: []u8, len: u32) List<u8> {
+    var v = List<u8>.new()
+    // The pattern repeats every 256 bytes. Copy whole periods in the fault/kill loops.
+    for j in 0..<math::min(usize(len), usize(256)) {
+        v->push(key[j % 32] +% u8.wrap(j *% 7))
+    }
+    if len > 256 {
+        let period: List<u8> = v.clone()
+        for v.len() < usize(len) {
+            v->append(period[..<math::min(period.len(), usize(len) - v.len())])
+        }
+    }
+    return v
+}
+
+fn open_store(budget: u64, io: std::Io) Store<MemDisk> {
+    let s: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+        MemDisk.new(),
+        Options{ budget: budget, .. },
+        io,
+    )
+    if s.error != null {
+        panic("open failed")
+    }
+    return s
+}
+
+// A handle with budget `SMALL_BUDGET` on a disk that already holds a store, or nothing.
+fn (d: own MemDisk).open_small(io: std::Io) Store<MemDisk> {
+    let s: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+        own d,
+        Options{ budget: SMALL_BUDGET, .. },
+        io,
+    )
+    if s.error != null {
+        panic("open failed")
+    }
+    return s
+}
+
+// Puts keys `from..<to`, each with a value of `len` bytes.
+fn put_range(s: mut Store<MemDisk>, from: u64, to: u64, len: u32, io: std::Io) !PutError {
+    var keys = List<u8>.new()
+    var values = List<u8>.new()
+    var lens = List<u32>.new()
+    for i in from..<to {
+        let k: [32]u8 = test_key(i)
+        keys->append(k)
+        values->append(test_value(k, len))
+        lens->push(len)
+    }
+    try s->put_many(keys, values, lens, io)
+}
+
+// Gets keys `from..<to`; every hit must be exactly the value put (the oracle). Returns the hits.
+fn hits(s: mut Store<MemDisk>, from: u64, to: u64, len: u32, io: std::Io) u64 {
+    var keys = List<u8>.new()
+    for i in from..<to {
+        keys->append(test_key(i))
+    }
+    let n: usize = usize(to - from)
+    var out: List<u8> = List<u8>.filled(n * usize(len), 0)
+    var lens: List<u32> = List<u32>.filled(n, 0)
+    let answered: usize!ArgumentError = s->get_many(keys, mut out, mut lens, io)
+    if answered.error != null {
+        panic("get_many refused its arguments")
+    }
+    testing::expect(answered == n)
+    var got: u64 = 0
+    var pos: usize = 0
+    for i in 0..<n {
+        if lens[i] != MISS {
+            testing::expect(lens[i] == len)
+            let want: List<u8> = test_value(test_key(from + u64(i)), len)
+            testing::expect(out[pos..<(pos + usize(len))] == want)
+            pos += usize(len)
+            got += 1
+        }
+    }
+    return got
+}
+
+fn hit(s: mut Store<MemDisk>, i: u64, len: u32, io: std::Io) bool {
+    return hits(mut s, i, i + 1, len, io) == 1
+}
+
+// Lets the handle's view expire, so its next call re-reads the manifest.
+fn later(io: std::Io) {
+    if time::sleep(VIEW_TTL, io).error != null {
+        panic("sleep failed")
+    }
+}
+
+// Moves the disk between two handles: the second plays another process on the same directory.
+fn swap_disk(a: mut Store<MemDisk>, b: mut Store<MemDisk>) {
+    mem::swap(mut a.disk, mut b.disk)
+}
+
+fn manifest_of(s: Store<MemDisk>) Manifest {
+    let bytes: ?List<u8> = s.disk.bytes(Name.Manifest)
+    if bytes == null {
+        panic("no manifest")
+    }
+    let m: ?Manifest = Manifest.decode(bytes)
+    if m == null {
+        panic("invalid manifest")
+    }
+    return m
+}
+
+// The index position of the slot holding `fp`, or null.
+fn slot_of(s: Store<MemDisk>, fp: u64) ?u64 {
+    let m: Manifest = manifest_of(s)
+    let index: ?List<u8> = s.disk.bytes(Name.Index{ id: m.index_id })
+    if index == null {
+        return null
+    }
+    for pos in 0..<(m.slots() + MAX_PROBE) {
+        let at: usize = usize(pos * SLOT_LEN)
+        if u64.from_little_endian(index[at..<(at + 8)]) == fp {
+            return pos
+        }
+    }
+    return null
+}
+
+fn write_slot(s: mut Store<MemDisk>, pos: u64, fp: u64, loc: u64) {
+    let m: Manifest = manifest_of(s)
+    var slot: [16]u8 = [16]u8.filled(0)
+    slot[0..<8] = u64.to_little_endian(fp)
+    slot[8..<16] = u64.to_little_endian(loc)
+    s.disk->poke(Name.Index{ id: m.index_id }, pos * SLOT_LEN, slot)
+}
+
+// ---- I1, I16: round trip ----
+
+test "put then get returns exactly the bytes put" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    testing::expect(hits(mut s, 0, 4, 10, io) == 0)
+    try put_range(mut s, 0, 4, 10, io)
+    try put_range(mut s, 4, 6, 0, io)
+    try put_range(mut s, 6, 7, MAX_VALUE, io)
+    testing::expect(hits(mut s, 0, 4, 10, io) == 4)
+    testing::expect(hits(mut s, 4, 6, 0, io) == 2)
+    testing::expect(hits(mut s, 6, 7, MAX_VALUE, io) == 1)
+    testing::expect(hits(mut s, 7, 20, 10, io) == 0)
+    let st: Stats = s.stats()
+    testing::expect(st.written == 7)
+    testing::expect(st.wipes == 1)
+    testing::expect(st.verify_failures == 0)
+    (own s).close(io)
+}
+
+fn slot_loc(s: Store<MemDisk>, pos: u64) u64 {
+    let m: Manifest = manifest_of(s)
+    let index: ?List<u8> = s.disk.bytes(Name.Index{ id: m.index_id })
+    if index == null {
+        panic("no index")
+    }
+    let at: usize = usize(pos * SLOT_LEN)
+    return u64.from_little_endian(index[(at + 8)..<(at + 16)])
+}
+
+fn fp_of(i: u64) u64 {
+    return fingerprint(test_key(i))
+}
+
+// Puts one key with a value of `len` bytes.
+fn put_one(s: mut Store<MemDisk>, i: u64, len: u32, io: std::Io) !PutError {
+    try put_range(mut s, i, i + 1, len, io)
+}
+
+test "a damaged record reads as a miss, never as other bytes (I1)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    let seg: Name = Name.Segment{ gen: 1 }
+    let orig: ?List<u8> = s.disk.bytes(seg)
+    if orig == null {
+        panic("no segment")
+    }
+    // len, gen, check (both halves), key (first and last byte), value (first and last byte)
+    let spots: [9]u64 = [0, 4, 8, 15, 16, 47, 48, 57, 3]
+    for at in spots {
+        let bad: [1]u8 = [orig[usize(at)] ^ 0x01]
+        s.disk->poke(seg, at, bad)
+        testing::expect(!hit(mut s, 0, 10, io))
+        s.disk->poke(seg, at, orig[usize(at)..<(usize(at) + 1)])
+        testing::expect(hit(mut s, 0, 10, io))
+    }
+    testing::expect(s.stats().verify_failures == 9)
+}
+
+test "a slot pointing at another key's record reads as a miss (I1)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 2, 10, io)
+    let pos0: ?u64 = slot_of(s, fp_of(0))
+    let pos1: ?u64 = slot_of(s, fp_of(1))
+    if pos0 == null || pos1 == null {
+        panic("slots not found")
+    }
+    write_slot(mut s, pos0, fp_of(0), slot_loc(s, pos1))
+    testing::expect(!hit(mut s, 0, 10, io))
+    testing::expect(hit(mut s, 1, 10, io))
+    // A slot whose gen left the window is dead: never read.
+    let loc1: u64 = slot_loc(s, pos1)
+    write_slot(mut s, pos1, fp_of(1), pack_loc(9, loc_off(loc1), 10))
+    let before: Stats = s.stats()
+    testing::expect(!hit(mut s, 1, 10, io))
+    testing::expect(s.stats().verify_failures == before.verify_failures)
+}
+
+// Overwrites the whole index the store uses, in place, with `slot` repeated.
+fn fill_index(s: mut Store<MemDisk>, fp: u64, loc: u64) {
+    let m: Manifest = manifest_of(s)
+    var bytes = List<u8>.new()
+    for _ in 0..<(m.slots() + MAX_PROBE) {
+        bytes->append(u64.to_little_endian(fp))
+        bytes->append(u64.to_little_endian(loc))
+    }
+    s.disk->poke(Name.Index{ id: m.index_id }, 0, bytes)
+}
+
+test "a probe reads at most 128 slots of a full or garbage index (I3)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    // Every slot claims the asked key, at live but wrong locations: each fails verify.
+    fill_index(mut s, fp_of(5), pack_loc(1, 64, 10))
+    var before: u64 = s.disk.index_read
+    testing::expect(!hit(mut s, 5, 10, io))
+    testing::expect(s.disk.index_read - before <= MAX_PROBE * SLOT_LEN)
+    testing::expect(s.stats().verify_failures <= MAX_PROBE)
+    // Every byte 0xff: no fingerprint matches, every slot dead.
+    fill_index(mut s, u64.MAX, u64.MAX)
+    before = s.disk.index_read
+    testing::expect(hits(mut s, 0, 50, 10, io) == 0)
+    testing::expect(s.disk.index_read - before <= 50 * MAX_PROBE * SLOT_LEN)
+    // Its slots are all dead (gen 0xffff is outside the window), so a put reuses one.
+    try put_one(mut s, 7, 10, io)
+    testing::expect(hit(mut s, 7, 10, io))
+}
+
+test "an insert lands at most 127 slots past its home, else it is dropped (I3)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    let pos0: ?u64 = slot_of(s, fp_of(0))
+    if pos0 == null {
+        panic("slot not found")
+    }
+    let live: u64 = slot_loc(s, pos0)
+    let home: u64 = fp_of(7) & (manifest_of(s).slots() - 1)
+    for k in 0..<MAX_PROBE {
+        write_slot(mut s, home + k, fp_of(0), live)
+    }
+    try put_one(mut s, 7, 10, io)
+    testing::expect(s.stats().dropped == 1)
+    testing::expect(!hit(mut s, 7, 10, io))
+    write_slot(mut s, home + MAX_PROBE - 1, 0, 0)
+    try put_one(mut s, 7, 10, io)
+    testing::expect(slot_of(s, fp_of(7)) == home + MAX_PROBE - 1)
+    testing::expect(hit(mut s, 7, 10, io))
+}
+
+test "get_many packs values and stops before one that doesn't fit" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 100, io)
+    try put_one(mut s, 1, 200, io)
+    try put_one(mut s, 2, 50, io)
+    var keys = List<u8>.new()
+    for i in 0..<u64(3) {
+        keys->append(test_key(i))
+    }
+    var lens: List<u32> = List<u32>.filled(3, 0)
+    var small: List<u8> = List<u8>.filled(250, 0)
+    testing::expect(try s->get_many(keys, mut small, mut lens, io) == 1)
+    testing::expect(lens[0] == 100)
+    testing::expect(small[..<100] == test_value(test_key(0), 100))
+    var big: List<u8> = List<u8>.filled(350, 0xaa)
+    testing::expect(try s->get_many(keys, mut big, mut lens, io) == 3)
+    testing::expect(lens == List<u32>.from([100, 200, 50]))
+    testing::expect(big[100..<300] == test_value(test_key(1), 200))
+    testing::expect(big[300..<350] == test_value(test_key(2), 50))
+    // A miss never stops the batch.
+    var two = List<u8>.new()
+    two->append(test_key(9))
+    two->append(test_key(0))
+    var none = List<u8>.new()
+    testing::expect(try s->get_many(two, mut none, mut lens, io) == 1)
+    testing::expect(lens[0] == MISS)
+}
+
+test "values land only in the caller's buffer, packed (I12)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 3, 20, io)
+    var keys = List<u8>.new()
+    for i in 0..<u64(3) {
+        keys->append(test_key(i))
+    }
+    var out: List<u8> = List<u8>.filled(100, 0xaa)
+    var lens: List<u32> = List<u32>.filled(3, 0)
+    testing::expect(try s->get_many(keys, mut out, mut lens, io) == 3)
+    for b in out[60..] {
+        testing::expect(b == 0xaa)
+    }
+    // Damage on disk after the call changes nothing the caller holds.
+    let copy: List<u8> = out.clone()
+    s.disk->poke(Name.Segment{ gen: 1 }, 48, [_]u8([0, 0, 0]))
+    testing::expect(out == copy)
+}
+
+test "duplicate, oversize and present keys are dropped; the first value wins" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(4 * SMALL_BUDGET, io)
+    var keys = List<u8>.new()
+    var values = List<u8>.new()
+    keys->append(test_key(0))
+    values->append(test_value(test_key(0), 10))
+    keys->append(test_key(0))
+    values->append(test_value(test_key(5), 20))
+    keys->append(test_key(1))
+    values->append(List<u8>.filled(usize(MAX_VALUE) + 1, 7))
+    let lens: [3]u32 = [10, 20, MAX_VALUE + 1]
+    try s->put_many(keys, values, lens, io)
+    let st: Stats = s.stats()
+    testing::expect(st.written == 1)
+    testing::expect(st.too_large == 1)
+    testing::expect(hit(mut s, 0, 10, io))
+    testing::expect(!hit(mut s, 1, 10, io))
+    let locks: u64 = s.disk.count(Call.Lock)
+    try put_one(mut s, 0, 30, io)
+    testing::expect(s.stats().present == 1)
+    testing::expect(s.disk.count(Call.Lock) == locks)
+    testing::expect(hit(mut s, 0, 10, io))
+}
+
+test "bad lengths are refused" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let key: [32]u8 = test_key(0)
+    let one: [1]u32 = [3]
+    testing::expect(s->put_many(key[..<31], "abc", one, io).error == PutError.BadArguments)
+    testing::expect(s->put_many(key, "ab", one, io).error == PutError.BadArguments)
+    let two: [2]u32 = [1, 2]
+    testing::expect(s->put_many(key, "abc", two, io).error == PutError.BadArguments)
+    var out: List<u8> = List<u8>.filled(8, 0)
+    var lens = List<u32>.new()
+    testing::expect(s->get_many(key, mut out, mut lens, io).error == ArgumentError.BadLengths)
+    var lens1: List<u32> = List<u32>.filled(1, 0)
+    testing::expect(
+        s->get_many(key[..<20], mut out, mut lens1, io).error == ArgumentError.BadLengths,
+    )
+    testing::expect(
+        Store<MemDisk>.open(MemDisk.new(), Options{ budget: 1000, .. }, io).error
+        == OpenError.BadOptions,
+    )
+}
+
+test "a put that can't take the lock in time is dropped as busy" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    s.disk.other_locked = true
+    testing::expect(put_one(mut s, 1, 10, io).error == PutError.Busy)
+    testing::expect(!hit(mut s, 1, 10, io))
+    s.disk.other_locked = false
+    try put_one(mut s, 1, 10, io)
+    testing::expect(hit(mut s, 1, 10, io))
+}
+
+// ---- the mutation log: I4, I7, I9, I10 ----
+
+// Checks a whole log: segments are only appended to (I4); a segment or index is removed, or replaced by a create,
+// only once a durable manifest no longer names it (I9); every manifest renamed into place is valid, synced, names a
+// synced index of the right size, and the directory entries of that index and of its active segment were synced
+// before the rename (I10). A test's change to the manifest (`Call.Outside`) forgets the durable one: the store may
+// be wiped after it.
+fn (d: MemDisk).check_log() {
+    var names = Map<String, usize>.new()
+    var ends = Map<usize, u64>.new()
+    // Each file's size by the log: what writes and grows made it.
+    var sizes = Map<usize, u64>.new()
+    var synced = Set<usize>.new()
+    var durable_nodes = Set<usize>.new()
+    // Names created since the last directory sync.
+    var fresh = Set<String>.new()
+    var pending: ?Manifest = null
+    var durable: ?Manifest = null
+    for op in d.log {
+        match op.call {
+            Call.Create => {
+                names->put(op.name.clone(), op.node)
+                fresh->add(op.name.clone())
+            }
+            Call.WriteAt => {
+                sizes->put(op.node, math::max(sizes.get(op.node) ?? 0, op.off + op.len))
+                if op.name.starts_with("seg.") {
+                    let end: u64 = ends.get(op.node) ?? 0
+                    testing::expect(op.off >= end)
+                    ends->put(op.node, op.off + op.len)
+                }
+            }
+            Call.Grow => sizes->put(op.node, math::max(sizes.get(op.node) ?? 0, op.len))
+            Call.Sync => synced->add(op.node)
+            Call.SyncDir => {
+                for n in synced.items() {
+                    durable_nodes->add(n)
+                }
+                fresh->clear()
+                if pending != null {
+                    durable = pending
+                }
+            }
+            Call.Rename => {
+                if names->remove(op.name) != null {}
+                names->put(op.to.clone(), op.node)
+                if op.to == "manifest" {
+                    let m: ?Manifest = Manifest.decode(op.bytes)
+                    if m == null {
+                        panic("an invalid manifest was renamed into place")
+                    }
+                    testing::expect(durable_nodes.contains(op.node))
+                    let index_name: String = Name.Index{ id: m.index_id }.text()
+                    let index: ?usize = names.get(index_name)
+                    if index == null {
+                        panic("a manifest names a missing index")
+                    }
+                    testing::expect(durable_nodes.contains(index))
+                    testing::expect(!fresh.contains(index_name))
+                    testing::expect(!fresh.contains(Name.Segment{ gen: m.active }.text()))
+                    testing::expect(sizes.get(index) == index_bytes(m.log2_slots))
+                    pending = m
+                }
+            }
+            Call.Remove => {
+                if names->remove(op.name) != null {}
+                let name: ?Name = Name.parse(op.name)
+                if name != null {
+                    testing::expect(!names_it(durable, name) && !names_it(pending, name))
+                }
+            }
+            Call.Outside => {
+                if op.name == "manifest" {
+                    durable = null
+                    pending = null
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Whether `m` names the file: its manifest, index or a segment in its window.
+fn names_it(m: ?Manifest, name: Name) bool {
+    if m == null {
+        return false
+    }
+    match name {
+        Name.Segment => return name.gen >= m.oldest && name.gen <= m.active
+        Name.Index => return name.id == m.index_id
+        Name.Manifest => return true
+        Name.ManifestTmp => return false
+    }
+}
+
+// Sum of the live segments, index and manifest the disk holds now (I8).
+fn store_bytes(s: Store<MemDisk>) u64 {
+    let m: Manifest = manifest_of(s)
+    var total: u64 = u64(MANIFEST_LEN) + index_bytes(m.log2_slots)
+    for g in m.oldest..=m.active {
+        let seg: ?List<u8> = s.disk.bytes(Name.Segment{ gen: g })
+        if seg != null {
+            total += u64(seg.len())
+        }
+    }
+    return total
+}
+
+test "rolls evict whole segments to keep the budget, index included (I8)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // 16 full segments and the manifest fit, but not with the index. Check between rolls too:
+    // just after a roll the empty space in the active segment can hide a missing index charge.
+    let budget: u64 = SMALL_BUDGET + 4096
+    let len: u32 = 1024 - 48
+    var s: Store<MemDisk> = open_store(budget, io)
+    for b in 0..<u64(80) {
+        try put_range(mut s, b * 20, b * 20 + 20, len, io)
+        testing::expect(s.stats().rebuilds == 0)
+        testing::expect(store_bytes(s) <= budget + record_size(len))
+    }
+    testing::expect(s.stats().evicted > 0)
+    testing::expect(hits(mut s, 0, 20, len, io) == 0)
+    testing::expect(hits(mut s, 1580, 1600, len, io) == 20)
+    // Evicted segments are gone from the directory too.
+    let m: Manifest = manifest_of(s)
+    testing::expect(!s.disk.exists(Name.Segment{ gen: m.oldest - 1 }))
+    s.disk.check_log()
+}
+
+test "records are written before the slots that point at them (I7)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    for b in 0..<u64(10) {
+        let from: usize = s.disk.log.len()
+        try put_range(mut s, b * 30, b * 30 + 30, 1000, io)
+        var last_record: usize = 0
+        var first_slot: usize = usize.MAX
+        let index: String = Name.Index{ id: s.m.index_id }.text()
+        for i in from..<s.disk.log.len() {
+            let op: Op = s.disk.log[i]
+            if op.call == Call.WriteAt && op.name.starts_with("seg.") {
+                last_record = i
+            }
+            if op.call == Call.WriteAt && op.name == index && first_slot == usize.MAX {
+                first_slot = i
+            }
+        }
+        testing::expect(last_record < first_slot)
+    }
+    testing::expect(s.stats().rolls >= 3)
+}
+
+test "a leftover name is removed and created fresh, never truncated (I4)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 1000, io)
+    // A crashed roll left seg.2 behind; a reader still holds it open.
+    s.disk->put_file(Name.Segment{ gen: 2 }, "leftover bytes")
+    let old: ?File = try s.disk->open_read(Name.Segment{ gen: 2 }, 100, io)
+    if old == null {
+        panic("no leftover")
+    }
+    try put_range(mut s, 1, 80, 1000, io)
+    testing::expect(s.stats().rolls >= 1)
+    var buf: [14]u8 = [14]u8.filled(0)
+    testing::expect(try s.disk->read_at(old, 0, mut buf, io))
+    testing::expect(buf == "leftover bytes".bytes())
+    testing::expect(hits(mut s, 0, 80, 1000, io) == 80)
+    s.disk.check_log()
+}
+
+test "a roll sweeps orphans and leaves names that aren't kstash's (I11)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 1000, io)
+    s.disk->put_file(Name.Segment{ gen: 0 }, "x")
+    s.disk->put_file(Name.Segment{ gen: 9 }, "x")
+    s.disk->put_file(Name.Index{ id: 5 }, "x")
+    s.disk->put_file(Name.ManifestTmp, "x")
+    s.disk->put_raw("seg.01", "x")
+    s.disk->put_raw("notes", "x")
+    try put_range(mut s, 1, 80, 1000, io)
+    testing::expect(s.stats().rolls >= 1)
+    let m: Manifest = manifest_of(s)
+    var want = List<String>.from([
+        "manifest",
+        "notes",
+        "seg.01",
+        Name.Index{ id: m.index_id }.text(),
+    ])
+    for g in m.oldest..=m.active {
+        want->push(Name.Segment{ gen: g }.text())
+    }
+    want->sort()
+    testing::expect(s.disk.list_text() == want)
+}
+
+test "a rebuild grows the index when sampled occupancy passes 3/4" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 5000, 8, io)
+    let first: u32 = manifest_of(s).log2_slots
+    for b in 0..<u64(20) {
+        try put_range(mut s, b * 100, b * 100 + 100, 8, io)
+    }
+    let st: Stats = s.stats()
+    testing::expect(st.rebuilds >= 1)
+    let m: Manifest = manifest_of(s)
+    testing::expect(m.log2_slots > first)
+    testing::expect(m.index_id == 1 + st.rebuilds)
+    testing::expect(!s.disk.exists(Name.Index{ id: 1 }))
+    testing::expect(hits(mut s, 0, 2000, 8, io) == 2000 - st.dropped)
+    s.disk.check_log()
+}
+
+// Non-empty slots of the index the manifest names.
+fn used_slots(s: Store<MemDisk>) u64 {
+    let m: Manifest = manifest_of(s)
+    let index: ?List<u8> = s.disk.bytes(Name.Index{ id: m.index_id })
+    if index == null {
+        panic("no index")
+    }
+    var used: u64 = 0
+    for pos in 0..<(m.slots() + MAX_PROBE) {
+        let at: usize = usize(pos * SLOT_LEN)
+        if u64.from_little_endian(index[at..<(at + 8)]) != 0 {
+            used += 1
+        }
+    }
+    return used
+}
+
+test "at the index cap, occupancy rebuilds only once a quarter of the sample is dead" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let cap: u32 = max_log2_slots(SMALL_BUDGET)
+    var next: u64 = 0
+    for next < 8000 {
+        try put_range(mut s, next, next + 500, 8, io)
+        next += 500
+    }
+    // At the cap, past 3/4 full, nothing evicted yet: no slot is dead.
+    testing::expect(manifest_of(s).log2_slots == cap)
+    testing::expect(used_slots(s) * 4 > (u64(1) << u64(cap)) * 3)
+    testing::expect(s.stats().evicted == 0)
+    let before: Stats = s.stats()
+    for _ in 0..<20 {
+        try put_range(mut s, next, next + 20, 8, io)
+        next += 20
+    }
+    testing::expect(s.stats().evicted == 0)
+    testing::expect(s.stats().rebuilds == before.rebuilds)
+    // Every other slot dead (as if their segments were evicted): a rebuild at the same size frees them.
+    let m: Manifest = manifest_of(s)
+    let dead: u64 = pack_loc(m.oldest -% 1, 0, 0)
+    for pos in 0..<(m.slots() / 2) {
+        write_slot(mut s, pos * 2, fmix64(pos) | 1, dead)
+    }
+    try put_range(mut s, next, next + 20, 8, io)
+    testing::expect(s.stats().rebuilds == before.rebuilds + 1)
+    testing::expect(manifest_of(s).log2_slots == cap)
+    testing::expect(used_slots(s) * 2 < m.slots())
+    s.disk.check_log()
+}
+
+test "a rebuild reads twice to size one bounded table, from either source (I2)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 600, 8, io)
+    for scan in [_]bool([false, true]) {
+        testing::expect(try s.disk->lock_writer(0s, io))
+        try s->writer_refresh(io)
+        let m: Manifest = s.m
+        let reads: u64 = s.disk.count(Call.LockedReadAt)
+        // One index chunk or one segment window, counted then re-read for insertion.
+        try s->rebuild(m, scan, io)
+        testing::expect(s.disk.count(Call.LockedReadAt) - reads == 2)
+        testing::expect(s.m.log2_slots == log2_slots_for(600, SMALL_BUDGET))
+        testing::expect(s.segs.len() == 0)
+        s->close_index_write(io)
+        s.disk->unlock_writer(io)
+    }
+    testing::expect(hits(mut s, 0, 600, 8, io) == 600)
+}
+
+test "a rebuild from the segments keeps the newest records, at most what the largest index holds (I2)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let most: u64 = (u64(1) << u64(max_log2_slots(SMALL_BUDGET))) + MAX_PROBE
+    let n: u64 = most + 1000
+    var next: u64 = 0
+    for next < n {
+        try put_range(mut s, next, next + 500, 8, io)
+        next += 500
+    }
+    testing::expect(s.stats().evicted == 0)
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    let before: Stats = s.stats()
+    try put_one(mut s, next, 8, io)
+    testing::expect(s.stats().rebuilds == before.rebuilds + 1)
+    testing::expect(index_bytes(s.m.log2_slots) == SMALL_BUDGET / 8 + 2048)
+    // Every record in the segments was collected or counted as dropped; the newest were collected.
+    testing::expect(s.stats().dropped - before.dropped >= next + 1 - most)
+    testing::expect(hits(mut s, next - 1000, next + 1, 8, io) == 1001)
+}
+
+test "a missing or wrong-size index is rebuilt from the segments" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 30, 100, io)
+    s.disk->drop_file(Name.Index{ id: 1 })
+    later(io)
+    try put_one(mut s, 100, 100, io)
+    testing::expect(s.stats().rebuilds == 1)
+    testing::expect(s.stats().wipes == 1)
+    testing::expect(hits(mut s, 0, 30, 100, io) == 30)
+    testing::expect(hit(mut s, 100, 100, io))
+    // One byte too many.
+    let m: Manifest = manifest_of(s)
+    s.disk->poke(Name.Index{ id: m.index_id }, index_bytes(m.log2_slots), [_]u8([0]))
+    later(io)
+    try put_one(mut s, 101, 100, io)
+    testing::expect(s.stats().rebuilds == 2)
+    testing::expect(hits(mut s, 0, 30, 100, io) == 30)
+    testing::expect(hits(mut s, 100, 102, 100, io) == 2)
+}
+
+// A record as a writer stamps it in segment `gen`.
+fn record(i: u64, len: u32, gen: u64) List<u8> {
+    let k: [32]u8 = test_key(i)
+    var buf = List<u8>.new()
+    serialise(mut buf, k, test_value(k, len))
+    buf[4..<8] = u32.to_little_endian(u32.wrap(gen))
+    return buf
+}
+
+test "a segment scan resyncs past garbage and skips torn records" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let m = Manifest{
+        log2_slots: 10,
+        epoch: 77,
+        oldest: 1,
+        active: 2,
+        index_id: 1,
+        budget: SMALL_BUDGET,
+    }
+    s.disk->put_file(Name.Manifest, m.encode())
+    var seg1: List<u8> = List<u8>.filled(16, 0xff)
+    seg1->append(record(0, 30, 1))
+    seg1->append(List<u8>.filled(8, 0))
+    seg1->append(record(1, 5, 2))
+    seg1->append(record(2, 40, 1))
+    let torn: List<u8> = record(3, 500, 1)
+    seg1->append(torn[..<300])
+    s.disk->put_file(Name.Segment{ gen: 1 }, seg1)
+    var seg2: List<u8> = record(4, 10, 2)
+    var bad: List<u8> = record(5, 10, 2)
+    bad[50] ^= 0x10
+    seg2->append(own bad)
+    seg2->append(record(6, 10, 2))
+    s.disk->put_file(Name.Segment{ gen: 2 }, seg2)
+    try put_one(mut s, 50, 10, io)
+    testing::expect(s.stats().rebuilds == 1)
+    testing::expect(s.stats().wipes == 0)
+    testing::expect(hit(mut s, 0, 30, io))
+    testing::expect(!hit(mut s, 1, 5, io))
+    testing::expect(hit(mut s, 2, 40, io))
+    testing::expect(!hit(mut s, 3, 500, io))
+    testing::expect(hit(mut s, 4, 10, io))
+    testing::expect(!hit(mut s, 5, 10, io))
+    testing::expect(hit(mut s, 6, 10, io))
+    testing::expect(hit(mut s, 50, 10, io))
+}
+
+test "a missing or invalid manifest wipes the store; other names stay" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 10, 100, io)
+    s.disk->put_raw("notes", "x")
+    s.disk->drop_file(Name.Manifest)
+    try put_one(mut s, 20, 100, io)
+    testing::expect(s.stats().wipes == 2)
+    testing::expect(hits(mut s, 0, 10, 100, io) == 0)
+    testing::expect(hit(mut s, 20, 100, io))
+    s.disk->poke(Name.Manifest, 8, [_]u8([2]))
+    try put_one(mut s, 21, 100, io)
+    testing::expect(s.stats().wipes == 3)
+    testing::expect(!hit(mut s, 20, 100, io))
+    testing::expect(hit(mut s, 21, 100, io))
+    testing::expect(s.disk.exists(Name.Manifest))
+    testing::expect(s.disk.list_text().contains("notes"))
+}
+
+test "a read error on the manifest fails the put and never wipes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 10, 100, io)
+    let names: List<String> = s.disk.list_text()
+    s.disk->fail(Call.OpenRead, 0, std::IoError.Device, true)
+    testing::expect(put_one(mut s, 20, 100, io).error == PutError.Io{ cause: std::IoError.Device })
+    s.disk.faults->clear()
+    s.disk->fail(Call.Size, 0, std::IoError.Device, true)
+    testing::expect(put_one(mut s, 20, 100, io).error == PutError.Io{ cause: std::IoError.Device })
+    s.disk.faults->clear()
+    s.disk->fail(Call.LockedReadAt, 0, std::IoError.Device, true)
+    testing::expect(put_one(mut s, 20, 100, io).error == PutError.Io{ cause: std::IoError.Device })
+    s.disk.faults->clear()
+    testing::expect(s.stats().wipes == 1)
+    testing::expect(s.disk.list_text() == names)
+    testing::expect(hits(mut s, 0, 10, 100, io) == 10)
+    try put_one(mut s, 20, 100, io)
+    testing::expect(hit(mut s, 20, 100, io))
+}
+
+// ---- several handles: one disk moved between them (`swap_disk`) ----
+
+test "a put computes everything from the manifest read under the lock (I6)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut a, 0, 1000, io)
+    var b: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    try put_range(mut b, 100, 170, 1000, io)
+    testing::expect(b.stats().rolls >= 1)
+    swap_disk(mut a, mut b)
+    let m: Manifest = manifest_of(a)
+    testing::expect(a.m.active == 1)
+    let from: usize = a.disk.log.len()
+    try put_one(mut a, 1, 1000, io)
+    var appended: u64 = 0
+    for i in from..<a.disk.log.len() {
+        let op: Op = a.disk.log[i]
+        if op.call == Call.WriteAt && op.name.starts_with("seg.") {
+            testing::expect(op.name == Name.Segment{ gen: m.active }.text())
+            appended += 1
+        }
+    }
+    testing::expect(appended == 1)
+    testing::expect(hits(mut a, 0, 2, 1000, io) == 2)
+    testing::expect(hits(mut a, 100, 170, 1000, io) == 70)
+}
+
+test "a new epoch drops every cache of a handle (I14)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut a, 0, 5, 100, io)
+    testing::expect(hits(mut a, 0, 5, 100, io) == 5)
+    testing::expect(a.segs.len() == 1)
+    a.promos->push(Promo{ key: test_key(0), fp: fp_of(0), loc: 0, gen: 1 })
+    let old_epoch: u64 = a.m.epoch
+    // Another handle finds the manifest damaged and starts the store again.
+    var b: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    b.disk->poke(Name.Manifest, 0, "garbage")
+    try put_range(mut b, 10, 12, 100, io)
+    testing::expect(b.stats().wipes == 1)
+    swap_disk(mut a, mut b)
+    later(io)
+    // seg.1 is a new file now: only a handle that dropped the old one reads it.
+    testing::expect(hits(mut a, 10, 12, 100, io) == 2)
+    testing::expect(hits(mut a, 0, 5, 100, io) == 0)
+    testing::expect(a.m.epoch != old_epoch)
+    testing::expect(a.promos.len() == 0)
+}
+
+test "slot writes go to the index the hold's manifest names (I15)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut a, 0, 5, 100, io)
+    var b: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    b.disk->drop_file(Name.Index{ id: 1 })
+    try put_one(mut b, 10, 100, io)
+    testing::expect(b.stats().rebuilds == 1)
+    swap_disk(mut a, mut b)
+    testing::expect(a.m.index_id == 1)
+    let from: usize = a.disk.log.len()
+    try put_one(mut a, 20, 100, io)
+    var slot_writes: u64 = 0
+    for i in from..<a.disk.log.len() {
+        let op: Op = a.disk.log[i]
+        if op.call == Call.WriteAt && op.name.starts_with("index.") {
+            testing::expect(op.name == "index.2")
+            slot_writes += 1
+        }
+    }
+    testing::expect(slot_writes == 1)
+    testing::expect(hits(mut a, 0, 5, 100, io) == 5)
+    testing::expect(hit(mut a, 10, 100, io))
+    testing::expect(hit(mut a, 20, 100, io))
+}
+
+test "a put is a hit for every handle after its refresh; open costs O(1) calls (I16)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut a, 0, 40, 100, io)
+    testing::expect(hits(mut a, 0, 40, 100, io) == 40)
+    var b: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    testing::expect(hits(mut b, 0, 40, 100, io) == 0)
+    later(io)
+    testing::expect(hits(mut b, 0, 40, 100, io) == 40)
+    // Opening reads the manifest and opens the index, whatever the store holds.
+    let small: MemDisk = mem::replace(mut b.disk, MemDisk.new())
+    let before: u64 = small.total_calls()
+    let c: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+        own small,
+        Options{ budget: SMALL_BUDGET, .. },
+        io,
+    )
+    if c.error != null {
+        panic("open failed")
+    }
+    let cost: u64 = c.disk.total_calls() - before
+    testing::expect(cost <= 6)
+    var d: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    for k in 0..<u64(10) {
+        try put_range(mut d, k * 60, k * 60 + 60, 1000, io)
+    }
+    let big: MemDisk = mem::replace(mut d.disk, MemDisk.new())
+    let before_big: u64 = big.total_calls()
+    let e: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+        own big,
+        Options{ budget: SMALL_BUDGET, .. },
+        io,
+    )
+    if e.error != null {
+        panic("open failed")
+    }
+    testing::expect(e.disk.total_calls() - before_big == cost)
+}
+
+// ---- promotion (§6) ----
+
+test "all-hit builds on a store that isn't full write nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // Several sealed segments, a fifth of the budget: hits in the oldest are not near eviction.
+    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    for b in 0..<u64(8) {
+        try put_range(mut s, b * 50, b * 50 + 50, 4000, io)
+    }
+    testing::expect(s.m.oldest == 1 && s.m.active >= 5)
+    let writes: u64 = s.disk.count(Call.WriteAt)
+    let locks: u64 = s.disk.count(Call.Lock)
+    for _ in 0..<3 {
+        later(io)
+        testing::expect(hits(mut s, 0, 400, 4000, io) == 400)
+        try put_range(mut s, 0, 400, 4000, io)
+    }
+    testing::expect(s.promos.len() == 0)
+    testing::expect(s.disk.count(Call.WriteAt) == writes)
+    testing::expect(s.disk.count(Call.Lock) == locks)
+    s->finish(io)
+    testing::expect(s.disk.count(Call.WriteAt) == writes)
+}
+
+// The gen key `i` lives in, by the handle's view, or 0 on a miss.
+fn gen_of(s: mut Store<MemDisk>, i: u64, io: std::Io) u64 {
+    var buf: List<u8> = List<u8>.filled(usize(MAX_VALUE), 0)
+    let found: Found = s->lookup(test_key(i), mut buf, false, io)
+    match found {
+        Found.Hit => return found.gen
+        Found.Miss, Found.NoRoom => return 0
+    }
+}
+
+test "hits near eviction are copied forward once and outlive their segment" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    var next: u64 = 0
+    for s.stats().evicted < 2 {
+        try put_range(mut s, next, next + 20, 1000, io)
+        next += 20
+    }
+    let oldest: u64 = s.m.oldest
+    testing::expect(s.is_candidate(oldest))
+    testing::expect(!s.is_candidate(s.m.active - 1))
+    var old = List<u64>.new()
+    for i in 0..<next {
+        if gen_of(mut s, i, io) == oldest {
+            old->push(i)
+        }
+    }
+    testing::expect(old.len() >= 10)
+    // Five of them are read; five are not.
+    for k in 0..<usize(5) {
+        testing::expect(hit(mut s, old[k], 1000, io))
+    }
+    testing::expect(s.promos.len() == 5)
+    try put_range(mut s, next, next + 20, 1000, io)
+    next += 20
+    testing::expect(s.stats().promoted == 5)
+    testing::expect(s.promos.len() == 0)
+    for k in 0..<usize(5) {
+        testing::expect(gen_of(mut s, old[k], io) > oldest)
+    }
+    for s.m.oldest <= oldest {
+        try put_range(mut s, next, next + 20, 1000, io)
+        next += 20
+    }
+    for k in 0..<usize(5) {
+        testing::expect(hit(mut s, old[k], 1000, io))
+        testing::expect(!hit(mut s, old[k + 5], 1000, io))
+    }
+    testing::expect(s.stats().promoted == 5)
+}
+
+test "promotion candidates stop at S / 8 bytes; close publishes them if the lock is free" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    var next: u64 = 0
+    for s.stats().evicted < 2 {
+        try put_range(mut s, next, next + 20, 1000, io)
+        next += 20
+    }
+    for i in 0..<next {
+        if hit(mut s, i, 1000, io) {}
+    }
+    let cap: u64 = segment_size(SMALL_BUDGET) / 8 / record_size(1000)
+    testing::expect(u64(s.promos.len()) == cap)
+    // Busy at close: dropped.
+    s.disk.other_locked = true
+    s->finish(io)
+    testing::expect(s.stats().promoted == 0)
+    s.disk.other_locked = false
+    later(io)
+    for i in 0..<next {
+        if hit(mut s, i, 1000, io) {}
+    }
+    testing::expect(u64(s.promos.len()) == cap)
+    s->finish(io)
+    testing::expect(s.stats().promoted == cap)
+}
+
+// Fills a store of `SMALL_BUDGET` until two segments were evicted; returns the next unused key.
+fn fill_past_eviction(s: mut Store<MemDisk>, io: std::Io) u64 {
+    var next: u64 = 0
+    for s.stats().evicted < 2 {
+        if put_range(mut s, next, next + 20, 1000, io).error != null {
+            panic("put failed")
+        }
+        next += 20
+    }
+    return next
+}
+
+// A key whose record is in the oldest live segment.
+fn oldest_key(s: mut Store<MemDisk>, next: u64, io: std::Io) u64 {
+    for i in 0..<next {
+        if gen_of(mut s, i, io) == s.m.oldest {
+            return i
+        }
+    }
+    panic("no key in the oldest segment")
+}
+
+// Key 0 is at its home in gen 1. The next full segment will evict it at this budget.
+fn queue_oldest(s: mut Store<MemDisk>, io: std::Io) !PutError {
+    try put_one(mut s, 0, 1000, io)
+    try put_one(mut s, 1, 65536 - 1048 - 48, io)
+    try put_range(mut s, 2, 15, 65536 - 48, io)
+    testing::expect(s.m.oldest == 1 && s.m.active == 15 && s.w_end == 0)
+    testing::expect(hit(mut s, 0, 1000, io))
+    testing::expect(s.promos.len() == 1)
+}
+
+test "a promotion rechecks proximity to eviction after another writer raises the budget" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try queue_oldest(mut a, io)
+    var b: Store<MemDisk> = open_store(2 * SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    try put_one(mut b, 15, 65536 - 48, io)
+    swap_disk(mut a, mut b)
+    try put_one(mut a, 16, 10, io)
+    testing::expect(a.m.budget == 2 * SMALL_BUDGET && !a.is_candidate(1))
+    testing::expect(a.stats().promoted == 0)
+    testing::expect(gen_of(mut a, 0, io) == 1)
+}
+
+test "a promotion reserves its slot even when its append evicts the original" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try queue_oldest(mut s, io)
+    let home: u64 = fp_of(0) % s.m.slots()
+    var i: u64 = 15
+    for fp_of(i) % s.m.slots() != home {
+        i += 1
+    }
+    // The colliding insert fills gen 15; the promotion rolls into 16. Gen 1's slot now looks
+    // dead to free_slot, but the batch already owes that slot to the promotion.
+    try put_one(mut s, i, 65536 - 48, io)
+    testing::expect(s.m.oldest == 2 && s.stats().promoted == 1)
+    testing::expect(gen_of(mut s, 0, io) == 16)
+    testing::expect(gen_of(mut s, i, io) == 15)
+    testing::expect(hit(mut s, 0, 1000, io) && hit(mut s, i, 65536 - 48, io))
+}
+
+test "a promotion-only publish samples occupancy from its first fingerprint" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try queue_oldest(mut s, io)
+    s.disk->crowd_index()
+    // fp_of(0) never samples page 5; a constant zero seed samples it three times out of eight.
+    s.disk->poke(Name.Index{ id: s.m.index_id }, 5 * PAGE, [4096]u8.filled(0))
+    s->finish(io)
+    testing::expect(s.stats().promoted == 1 && s.stats().rebuilds == 1)
+}
+
+test "a promotion copies only a record that verifies" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let next: u64 = fill_past_eviction(mut s, io)
+    let i: u64 = oldest_key(mut s, next, io)
+    let g: u64 = s.m.oldest
+    testing::expect(hit(mut s, i, 1000, io))
+    testing::expect(s.promos.len() == 1)
+    // The record goes bad between the hit and the put.
+    let pos: ?u64 = slot_of(s, fp_of(i))
+    if pos == null {
+        panic("slot not found")
+    }
+    let at: u64 = loc_off(slot_loc(s, pos)) + u64(HEADER_LEN) + 500
+    let seg: ?List<u8> = s.disk.bytes(Name.Segment{ gen: g })
+    if seg == null {
+        panic("no segment")
+    }
+    let bad: [1]u8 = [seg[usize(at)] ^ 0x40]
+    s.disk->poke(Name.Segment{ gen: g }, at, bad)
+    try put_one(mut s, next, 10, io)
+    testing::expect(s.stats().promoted == 0)
+    testing::expect(!hit(mut s, i, 1000, io))
+}
+
+test "two handles holding the same candidate: only the first copies it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    let next: u64 = fill_past_eviction(mut a, io)
+    let i: u64 = oldest_key(mut a, next, io)
+    let g: u64 = a.m.oldest
+    testing::expect(hit(mut a, i, 1000, io))
+    var b: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut b)
+    later(io)
+    testing::expect(hit(mut b, i, 1000, io))
+    testing::expect(b.promos.len() == 1)
+    swap_disk(mut a, mut b)
+    try put_one(mut a, next, 10, io)
+    testing::expect(a.stats().promoted == 1)
+    swap_disk(mut a, mut b)
+    // b's view is fresh and the gen still a candidate: only the slot check stops the second copy.
+    later(io)
+    testing::expect(!hit(mut b, next + 1, 10, io))
+    testing::expect(b.is_candidate(g))
+    let writes: u64 = b.disk.count_ops(Call.WriteAt, "seg.")
+    try put_one(mut b, next + 1, 10, io)
+    testing::expect(b.stats().promoted == 0)
+    testing::expect(b.disk.count_ops(Call.WriteAt, "seg.") == writes + 1)
+    testing::expect(hit(mut b, i, 1000, io))
+}
+
+// ---- limits ----
+
+test "a roll keeps the window under 2^14 gens" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    let top: u64 = MAX_WINDOW
+    let m = Manifest{
+        log2_slots: s.m.log2_slots,
+        epoch: s.m.epoch,
+        oldest: 1,
+        active: top,
+        index_id: s.m.index_id,
+        budget: SMALL_BUDGET,
+    }
+    s.disk->put_file(Name.Manifest, m.encode())
+    s.disk->put_file(Name.Segment{ gen: top - 1 }, "sealed")
+    // The active segment is full already: the next put rolls first.
+    s.disk->put_file(
+        Name.Segment{ gen: top },
+        List<u8>.filled(usize(segment_size(SMALL_BUDGET)), 0),
+    )
+    later(io)
+    try put_one(mut s, 1, 10, io)
+    let after: Manifest = manifest_of(s)
+    testing::expect(after.active == top + 1)
+    testing::expect(after.oldest == 2)
+    testing::expect(after.active - after.oldest < MAX_WINDOW)
+    testing::expect(s.segs.len() == 0)
+    testing::expect(s.disk.handles.len() == 2)  // index and append handle, nothing held for sizing
+    testing::expect(hit(mut s, 1, 10, io))
+}
+
+test "an index above the cap for the budget is rebuilt smaller" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var big: u64 = SMALL_BUDGET
+    for initial_log2_slots(big) <= max_log2_slots(SMALL_BUDGET) {
+        big *= 2
+    }
+    var s: Store<MemDisk> = open_store(big, io)
+    try put_one(mut s, 0, 10, io)
+    testing::expect(manifest_of(s).log2_slots > max_log2_slots(SMALL_BUDGET))
+    let disk: MemDisk = mem::replace(mut s.disk, MemDisk.new())
+    let opened: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+        own disk,
+        Options{ budget: SMALL_BUDGET, .. },
+        io,
+    )
+    if opened.error != null {
+        panic("open failed")
+    }
+    var t: Store<MemDisk> = own opened
+    var next: u64 = 1
+    for t.stats().rolls == 0 {
+        try put_range(mut t, next, next + 20, 1000, io)
+        next += 20
+    }
+    let m: Manifest = manifest_of(t)
+    testing::expect(m.budget == SMALL_BUDGET)
+    testing::expect(m.log2_slots <= max_log2_slots(SMALL_BUDGET))
+    testing::expect(t.stats().rebuilds == 1)
+    testing::expect(hit(mut t, 0, 10, io))
+    testing::expect(hits(mut t, 1, next, 1000, io) == next - 1)
+}
+
+test "with sync_seal, a segment is synced before the next is created" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for seal in [_]bool([false, true]) {
+        let opened: Store<MemDisk>!OpenError = Store<MemDisk>.open(
+            MemDisk.new(),
+            Options{ budget: SMALL_BUDGET, sync_seal: seal, .. },
+            io,
+        )
+        if opened.error != null {
+            panic("open failed")
+        }
+        var s: Store<MemDisk> = own opened
+        for b in 0..<u64(20) {
+            try put_range(mut s, b * 20, b * 20 + 20, 1000, io)
+        }
+        testing::expect(s.stats().rolls >= 3)
+        // The log position of each segment's last write and last sync.
+        var wrote = Map<String, usize>.new()
+        var synced = Map<String, usize>.new()
+        var created: u64 = 0
+        for i in 0..<s.disk.log.len() {
+            let op: Op = s.disk.log[i]
+            if op.name.starts_with("seg.") {
+                match op.call {
+                    Call.WriteAt => wrote->put(op.name.clone(), i)
+                    Call.Sync => synced->put(op.name.clone(), i)
+                    Call.Create => {
+                        let name: ?Name = Name.parse(op.name)
+                        if name != null {
+                            match name {
+                                Name.Segment => {
+                                    if name.gen > 1 {
+                                        let sealed: String = Name.Segment{
+                                            gen: name.gen - 1,
+                                        }.text()
+                                        let w: ?usize = wrote.get(sealed)
+                                        let y: ?usize = synced.get(sealed)
+                                        if w == null {
+                                            panic("a sealed segment was never written")
+                                        }
+                                        testing::expect((y != null && y > w) == seal)
+                                        created += 1
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        testing::expect(created == s.stats().rolls)
+    }
+}
+
+test "a manifest at the last gen or index id starts the store again, never an invalid successor (I10)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 10, io)
+    let base: Manifest = manifest_of(s)
+    // The active segment is full: the next put rolls, and `active + 1` would be 2^63.
+    let last_gen = Manifest{
+        log2_slots: base.log2_slots,
+        epoch: base.epoch,
+        oldest: ID_LIMIT - 1,
+        active: ID_LIMIT - 1,
+        index_id: base.index_id,
+        budget: SMALL_BUDGET,
+    }
+    s.disk->put_file(Name.Manifest, last_gen.encode())
+    s.disk->put_file(
+        Name.Segment{ gen: ID_LIMIT - 1 },
+        List<u8>.filled(usize(segment_size(SMALL_BUDGET)), 0),
+    )
+    later(io)
+    try put_one(mut s, 1, 10, io)
+    testing::expect(s.stats().wipes == 2)
+    testing::expect(manifest_of(s).active == 1)
+    testing::expect(hit(mut s, 1, 10, io))
+    // The index is missing and its successor id would be 2^63.
+    let after: Manifest = manifest_of(s)
+    let last_id = Manifest{
+        log2_slots: after.log2_slots,
+        epoch: after.epoch,
+        oldest: 1,
+        active: 1,
+        index_id: ID_LIMIT - 1,
+        budget: SMALL_BUDGET,
+    }
+    s.disk->put_file(Name.Manifest, last_id.encode())
+    later(io)
+    try put_one(mut s, 2, 10, io)
+    testing::expect(s.stats().wipes == 3)
+    testing::expect(manifest_of(s).index_id == 1)
+    testing::expect(hit(mut s, 2, 10, io))
+    s.disk.check_log()
+}
+
+test "a missing active segment is not remembered: a writer recreates it, and readers find it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var a: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut a, 0, 10, io)
+    a.disk->drop_file(Name.Segment{ gen: 1 })
+    // A reader looks for key 0, whose slot points into the missing active segment.
+    var reader: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut a, mut reader)
+    later(io)
+    testing::expect(!hit(mut reader, 0, 10, io))
+    // Another handle puts: its writer recreates seg.1.
+    var writer: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    swap_disk(mut reader, mut writer)
+    try put_one(mut writer, 1, 10, io)
+    testing::expect(writer.disk.exists(Name.Segment{ gen: 1 }))
+    swap_disk(mut reader, mut writer)
+    later(io)
+    testing::expect(reader.m.active == 1)
+    testing::expect(hit(mut reader, 1, 10, io))
+}
+
+// ---- faults and kills ----
+
+fn all_calls() List<Call> {
+    return List<Call>.from([
+        Call.OpenRead,
+        Call.ReadAt,
+        Call.LockedReadAt,
+        Call.Size,
+        Call.OpenWrite,
+        Call.Create,
+        Call.WriteAt,
+        Call.Grow,
+        Call.Sync,
+        Call.SyncDir,
+        Call.Rename,
+        Call.Remove,
+        Call.ListNames,
+        Call.Lock,
+    ])
+}
+
+fn (call: Call).reads() bool {
+    return (
+        call == Call.OpenRead
+        || call == Call.ReadAt
+        || call == Call.LockedReadAt
+        || call == Call.Size
+    )
+}
+
+// 8 KiB records: eight fill a segment at `SMALL_BUDGET`, so a few puts reach eviction, and one is a promotion
+// candidate (S / 8 bytes of them).
+const FAULT_LEN: u32 = 8144
+// Keys per put of the script.
+const FAULT_BATCH: u64 = 8
+
+// The manifest on disk, or null if there is none or it is invalid.
+fn (d: MemDisk).manifest_or_null() ?Manifest {
+    let bytes: ?List<u8> = d.bytes(Name.Manifest)
+    if bytes == null {
+        return null
+    }
+    return Manifest.decode(bytes)
+}
+
+// Fills every empty slot of the index the manifest names with a dead one (a gen outside the window).
+fn (d: mut MemDisk)->crowd_index() {
+    let m: ?Manifest = d.manifest_or_null()
+    if m == null {
+        return
+    }
+    let name: Name = Name.Index{ id: m.index_id }
+    var index: ?List<u8> = d.bytes(name)
+    if index == null {
+        return
+    }
+    let dead: u64 = pack_loc(m.oldest -% 1, 0, 0)
+    for at in 0..<(index.len() / 16) {
+        if u64.from_little_endian(index[(at * 16)..<(at * 16 + 8)]) == 0 {
+            index[(at * 16)..<(at * 16 + 8)] = u64.to_little_endian(fmix64(u64(at)) | 1)
+            index[(at * 16 + 8)..<(at * 16 + 16)] = u64.to_little_endian(dead)
+        }
+    }
+    d->poke(name, 0, index)
+}
+
+// The fault and kill tests' script: fills the store past eviction, promotes, crowds the index with dead slots
+// (an occupancy rebuild), loses the index (a rebuild from the segments), damages the manifest (a wipe), and puts
+// on. A failed put is what a fault does: ignored; `hits` checks every read against the oracle. Returns the keys
+// used: `0..<n`.
+fn scenario(s: mut Store<MemDisk>, io: std::Io) u64 {
+    var next: u64 = 0
+    for batch in 0..<24 {
+        if batch == 18 {
+            if hits(mut s, 0, next, FAULT_LEN, io) > next {}
+        } else if batch == 19 {
+            s.disk->crowd_index()
+        } else if batch == 20 {
+            let m: ?Manifest = s.disk.manifest_or_null()
+            if m != null {
+                s.disk->drop_file(Name.Index{ id: m.index_id })
+            }
+        } else if batch == 21 && s.disk.exists(Name.Manifest) {
+            s.disk->poke(Name.Manifest, 0, "garbage")
+        }
+        if put_range(mut s, next, next + FAULT_BATCH, FAULT_LEN, io).error != null {}
+        next += FAULT_BATCH
+        // Recover the actual crash image, before any later scripted damage can hide a tear.
+        if s.disk.mutations > s.disk.kill_at {
+            return next
+        }
+    }
+    if hits(mut s, 0, next, FAULT_LEN, io) > next {}
+    return next
+}
+
+// What a run of the scenario did.
+struct Run {
+    // Calls by kind (`all_calls` order) and mutations, as far as the scenario got.
+    calls: List<u64>,
+    mutations: u64,
+    // Faults set that never fired.
+    unfired: usize,
+    // Wipes of the scenario's handle and of the fresh one after it.
+    wipes: u64,
+    stats: Stats,
+}
+
+// Runs the scenario over `disk` (faults set on it already), then recovers with a fresh handle on the disk, faults
+// cleared: it opens, every hit is the value put, a put works, and after its roll `v1/` holds only the window's
+// segments, the index and the manifest (I11). The whole log passes `check_log`.
+fn (disk: own MemDisk).run_script(io: std::Io) Run {
+    var s: Store<MemDisk> = (own disk).open_small(io)
+    let next: u64 = scenario(mut s, io)
+    // Simulate process exit: release cached files without publishing any more promotions.
+    s->reset(io)
+    var d: MemDisk = mem::replace(mut s.disk, MemDisk.new())
+    var calls = List<u64>.new()
+    for call in all_calls() {
+        calls->push(d.count(call))
+    }
+    var r = Run{
+        calls: own calls,
+        mutations: d.mutations,
+        unfired: d.faults.len(),
+        wipes: s.stats().wipes,
+        stats: s.stats(),
+    }
+    d.faults->clear()
+    d.kill_at = u64.MAX
+    var t: Store<MemDisk> = (own d).open_small(io)
+    if hits(mut t, 0, next, FAULT_LEN, io) > next {}
+    var k: u64 = next
+    for t.stats().rolls == 0 && k < next + 4 * FAULT_BATCH {
+        testing::expect(put_range(mut t, k, k + FAULT_BATCH, FAULT_LEN, io).error == null)
+        k += FAULT_BATCH
+    }
+    testing::expect(t.stats().rolls > 0)
+    testing::expect(hits(mut t, k - FAULT_BATCH, k, FAULT_LEN, io) == FAULT_BATCH)
+    let m: Manifest = manifest_of(t)
+    var want = List<String>.from(["manifest", Name.Index{ id: m.index_id }.text()])
+    for g in m.oldest..=m.active {
+        if t.disk.exists(Name.Segment{ gen: g }) {
+            want->push(Name.Segment{ gen: g }.text())
+        }
+    }
+    want->sort()
+    testing::expect(t.disk.list_text() == want)
+    t->finish(io)
+    testing::expect(t.disk.handles.len() == 0)
+    t.disk.check_log()
+    r.wipes += t.stats().wipes
+    return r
+}
+
+// Only the numerous unlocked lookup reads are sampled; every call under the lock gets a fault.
+const MAX_GET_POINTS: u64 = 64
+
+test "a failed disk call loses puts, never returns wrong bytes, and the store recovers" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let dry: Run = MemDisk.new().run_script(io)
+    // The script reaches every path it is meant to.
+    testing::expect(dry.stats.evicted > 0)
+    testing::expect(dry.stats.promoted > 0)
+    testing::expect(dry.stats.rebuilds >= 2)
+    testing::expect(dry.stats.wipes == 2)
+    testing::expect(dry.wipes == 2)
+    let calls: List<Call> = all_calls()
+    for c in 0..<calls.len() {
+        let call: Call = calls[c]
+        let count: u64 = dry.calls[c]
+        testing::expect(count > 0)
+        let step: u64
+        if call == Call.ReadAt {
+            step = (count + MAX_GET_POINTS - 1) / MAX_GET_POINTS
+        } else {
+            step = 1
+        }
+        var skip: u64 = 0
+        for skip < count {
+            var d = MemDisk.new()
+            let cause: std::IoError
+            if call.reads() {
+                cause = std::IoError.Device
+            } else {
+                cause = std::IoError.NoSpace
+            }
+            d->fail(call, skip, cause, false)
+            let r: Run = (own d).run_script(io)
+            testing::expect(r.unfired == 0)
+            // A read error is never taken for a missing or invalid manifest.
+            if call.reads() {
+                testing::expect(r.wipes == dry.wipes)
+            }
+            skip += step
+        }
+    }
+}
+
+test "a writer killed at any mutation leaves a store the next one opens and repairs" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let dry: Run = MemDisk.new().run_script(io)
+    for n in 0..<dry.mutations {
+        var d = MemDisk.new()
+        d.kill_at = n
+        let r: Run = (own d).run_script(io)
+        testing::expect(r.mutations > n)
+    }
+}
+
+// ---- durability order: I9, I10 ----
+
+fn (d: MemDisk).count_ops(call: Call, prefix: String) u64 {
+    var n: u64 = 0
+    for op in d.log {
+        if op.call == call && op.name.starts_with(prefix) {
+            n += 1
+        }
+    }
+    return n
+}
+
+test "a segment or index is unlinked only after a durable manifest drops it (I9)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    for b in 0..<u64(70) {
+        try put_range(mut s, b * 20, b * 20 + 20, 1000, io)
+    }
+    // Small values on top: occupancy rebuilds replace the index too.
+    for b in 0..<u64(40) {
+        try put_range(mut s, 10000 + b * 100, 10000 + b * 100 + 100, 8, io)
+    }
+    testing::expect(s.disk.count_ops(Call.Remove, "seg.") >= 5)
+    testing::expect(s.disk.count_ops(Call.Remove, "index.") >= 1)
+    s.disk.check_log()
+}
+
+test "a sweep waits for a durable manifest: a failed sync after the rename removes nothing (I9)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    var fired: u64 = 0
+    // Every other manifest switch: the directory sync right after the rename fails.
+    var arm: bool = true
+    for b in 0..<u64(90) {
+        let rolls: u64 = s.stats().rolls
+        if arm {
+            s.disk->fail(Call.SyncDir, 1, std::IoError.Device, false)
+        }
+        if put_range(mut s, b * 20, b * 20 + 20, 1000, io).error != null {}
+        if arm && s.disk.faults.len() == 0 {
+            fired += 1
+            arm = false
+        } else if !arm && s.stats().rolls > rolls {
+            arm = true
+        }
+        s.disk.faults->clear()
+    }
+    testing::expect(fired >= 5)
+    testing::expect(s.stats().evicted >= 5)
+    if hits(mut s, 0, 1800, 1000, io) > 1800 {}
+    s.disk.check_log()
+}
+
+test "every manifest renamed into place is valid and names synced files (I10)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_range(mut s, 0, 100, 1000, io)
+    s.disk->drop_file(Name.Index{ id: manifest_of(s).index_id })
+    try put_range(mut s, 100, 200, 1000, io)
+    let st: Stats = s.stats()
+    testing::expect(st.wipes == 1 && st.rebuilds >= 1 && st.rolls >= 2)
+    testing::expect(
+        s.disk.count_ops(Call.Rename, "manifest.tmp") == st.wipes + st.rebuilds + st.rolls,
+    )
+    s.disk.check_log()
+}

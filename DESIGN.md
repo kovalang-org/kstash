@@ -125,24 +125,31 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
   [`2¹⁰`, `cap`], `cap` = the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. Why small at
   creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it 37% slower
   (*prototype*); it grows by rebuild. Why capped: the index counts in the budget (I8) and a rebuild holds the whole
-  new table in memory (≤ 256 MiB, ≤ `B` / 8); past the cap, small values get dropped inserts (misses), never more
-  disk or memory. Sizes at the cap (200 B values, `B` = 2 GiB) → 2²⁴ slots, ~6.7M live entries.
+  new table in memory: `16 × (nslots + 128)` bytes, at most `min(B / 8, 256 MiB) + 2 KiB` including the tail.
+  Past the cap, small values get dropped inserts (misses), never more disk or memory. Sizes at the cap (200 B
+  values, `B` = 2 GiB) → 2²⁴ slots, ~6.7M live entries.
 - **Rebuild due** when, at the end of a publish, sampled occupancy > 0.75 (non-empty, live or dead, share of 8
-  index pages of 256 slots), or the index is above the cap for the manifest's `B`. The pages are drawn from the
+  index pages of 256 slots), or the index is above the cap for the manifest's `B`. At the cap, occupancy triggers a
+  rebuild only if ≥ ¼ of the sampled slots are dead: a rebuild at the same size frees only dead slots, which appear
+  only at rolls (without this, a full index at the cap is rewritten at every publish). The pages are drawn from the
   batch's first `fp`: deterministic in simulation, uniform since `fp` is. Why sampling: dead slots are reused only
   when an insert meets them before an empty slot, so they pile up (prototype: 0.84 after 2.3 × `B` written, every
   miss probing far); 8 page reads find it. One trigger only: with mixed fingerprints, probe length and dropped
   inserts follow occupancy, and a trigger on drops alone would rebuild at the same size and drop again.
-- **Rebuild**: under the lock, copy every live slot (or, when the index is unusable, every verifying record of
-  every live segment, checking `len` and the EOF before hashing and resyncing 8 bytes at a time past garbage) into
-  a new table sized as above, reading the old index in chunks. Cost (*prototype*, 256 MiB): 18–21 ms from the
-  index, 40 ms by scan (warm); one rebuild per ~4.5 × `B` written with ~1 KiB values.
+- **Rebuild**: two passes under the lock. Count live slots (count capped at `cap + 128`), size one table as
+  above, then read again and insert directly into it. The extra read on this rare path avoids keeping a list of
+  slots alongside the table (I2). Read the old index in 64 KiB chunks. When unusable (missing, wrong size), scan
+  the live segments instead, newest first, in 2 MiB windows. Count only verifying records; on pass two insert up
+  to `cap + 128` of them and count the rest as dropped. A header whose `len` is over 2²⁰ − 1 or whose value passes
+  the EOF is no record (checked before hashing), garbage is passed 8 bytes at a time, and a segment's scan stops
+  at its first failed `read_at` (EOF or reservation); a read error fails the rebuild. Frequency (*prototype*):
+  one rebuild per ~4.5 × `B` written with ~1 KiB values.
 
 ## 6. Eviction and lazy promotion
 
-- **Eviction** is FIFO by whole segment: at each roll, `oldest` advances while `sealed + S + index > B` or the
-  window would reach 2¹⁴ gens. Cost: one manifest rename and unlinks (prototype: 0.38 ms median per roll with
-  eviction). No per-entry work: the evicted segment's slots become dead by leaving the window.
+- **Eviction** is FIFO by whole segment: at each roll, `oldest` advances while `sealed + S + index + 64 > B`
+  (64: the manifest) or the window would reach 2¹⁴ gens. Cost: one manifest rename and unlinks (prototype: 0.38 ms
+  median per roll with eviction). No per-entry work: the evicted segment's slots become dead by leaving the window.
 - **Lazy promotion** keeps the working set alive under FIFO (S3-FIFO's "lazy promotion", Yang et al., SOSP 2023):
   - A hit is a candidate only near eviction: `g < active` and `(active − g) × S ≥ ¾ × (B − index)`, i.e. its
     segment is in the oldest quarter of a full store. A store that isn't full promotes nothing.
@@ -229,7 +236,9 @@ on garbage.
   for the key.
 - **I2 No panic on disk bytes.** Lengths, offsets, gens, sizes and directory names from disk are checked before
   use; arithmetic on them wraps, saturates or is checked; anything that doesn't verify is a miss. No file content
-  makes a call panic or loop past its bounds; memory per call ≤ the batch + one value + the index (rebuild).
+  makes a call panic or loop past its bounds. Besides the batch and one value of scratch, rebuild buffers hold at
+  most `min(B / 8, 256 MiB) + 2 KiB` of table plus 64 KiB (index) or 2 MiB (segments) of scan space (§5). These
+  are buffer payloads, not allocator overhead, mappings, handle caches or directory listings.
 - **I3 Bounded probe.** No probe reads more than 128 slots; no writer places a slot more than 127 beyond its home.
 - **I4 Nothing mapped shrinks.** No store file is truncated or rewritten except index slot runs; a name is removed
   and created fresh before reuse.
@@ -238,8 +247,9 @@ on garbage.
 - **I6 One view per hold.** Every change in a lock hold is computed from the manifest read (or written) in that
   hold. The sweep's safety rests on it: no other process creates or names files meanwhile.
 - **I7 Records before slots.** Within a publish, a record's bytes are written before any slot pointing at them.
-- **I8 Budget.** After a roll: live segments + index + manifest ≤ `B` + one record. Not counted: files a
-  long-lived handle still maps after they left its view (until its next refresh, §12).
+- **I8 Budget.** After a roll: live segments + index + manifest ≤ `B` + one record. Between rolls, a rebuild that
+  grows the index may add its growth (≤ `B` / 16) until the next roll. Not counted: files a long-lived handle
+  still maps after they left its view (until its next refresh, §12).
 - **I9 Window before unlink.** A segment is unlinked only after a manifest with `oldest` past it is durable (the
   directory synced); an index only after one naming its successor is.
 - **I10 Every manifest written is valid** (§3), and names only files whose contents and directory entries are
@@ -249,18 +259,19 @@ on garbage.
 - **I12 Copy out.** No API returns a pointer or view into a mapping; values are copied into caller buffers.
 - **I13 In bounds.** No access touches a mapped byte at or past the EOF the disk last observed for that file, or
   past the mapping's reservation.
-- **I14 Epoch-scoped caches.** Everything a handle caches (index, segments, append handle, promotion candidates)
-  belongs to one epoch; a new epoch drops all of it.
-- **I15 One index per merged write.** A merged slot write reads and writes the same `index.<id>`, the one the hold's
-  manifest names.
+- **I14 Epoch-scoped caches.** Observing a new epoch drops the cached index, segments, active segment's write
+  handle and promotion candidates. A reader can read epoch A's manifest, race a wipe and open an index or segment
+  recreated under the same name for epoch B. Until refresh this can cause misses, never wrong bytes (I1).
+- **I15 One index per merged write.** Under the lock, all slot reads and writes use the same `open_write` handle
+  on the `index.<id>` the hold's manifest names.
 - **I16 Progress.** With no crash, fault, concurrent writer or budget change: a value put (not too large, not
   dropped) is a hit for every handle after its next view refresh, until its segment is evicted; open costs O(1) disk
   calls whatever the store's size.
 
 ## 10. Protocols
 
-A *handle* holds: a view (manifest copy, index handle, segment handles by gen), the writer's append handle, its
-pending promotions, and stats, all scoped to one epoch (I14). Readers take no lock. EOFs are the disk's business:
+A *handle* holds stats and epoch-scoped caches (I14): a view (manifest copy, index handle, segment handles by gen),
+the active segment's write handle and pending promotions. Readers take no lock. EOFs are the disk's business:
 `read_at` refreshes a file's EOF once when a read passes it (§15), so the core keeps no EOF cache.
 
 ### 10.1 Open
@@ -279,8 +290,10 @@ pending promotions, and stats, all scoped to one epoch (I14). Readers take no lo
    thread at a time, so between calls no view of a mapping exists; unmapping keeps a long-lived handle from pinning
    evicted files, file descriptors and mappings (prototype readers held 520–580 at once).
 2. Per key: `fp`, probe (§5). For a slot with equal `fp` whose gen is live and whose `len` fits the rest of `out`:
-   1. Open `seg.<g>` once per handle. Not found → remembered as a miss (safe: the reader never opens a gen
-      outside its window, §4). Any other error → miss, not remembered.
+   1. Open `seg.<g>` once per handle. Not found → remembered as a miss if `g < active` (safe: the reader never
+      opens a gen outside its window, §4). A missing active segment is not remembered: a writer recreates it
+      (10.3 step 3), and remembering it would hide its records until it left the window. Any other error → miss,
+      not remembered.
    2. Read the 48-byte header; compare `len`, key. Read the value straight into the caller's buffer; compute
       `check` over key ‖ value. All equal → hit; else next slot (a key can have a stale slot and a promoted one).
    A candidate whose `len` doesn't fit stops the batch before that key.
@@ -290,24 +303,26 @@ pending promotions, and stats, all scoped to one epoch (I14). Readers take no lo
 ### 10.3 put_many
 
 Without the lock:
-1. Check arguments; drop values over the limit, duplicate keys in the batch, and keys that already hit (these
-   lookups count in no stat and promote nothing).
+1. Check arguments; drop values over the limit, duplicate keys in the batch, and keys that already hit (with any
+   length: the first value wins, §1; these lookups count in no stat and promote nothing).
 2. Serialise the rest as records, `gen` left 0, `check` computed. Why outside: the lock is held ~2.6 ms per 5,000
    cold records by every later writer at K = 12 (prototype); checksumming 5 MB inside it would add ~1 ms each.
 
 Under the lock (wait at most `lock_timeout`, default 1 s; timed out → the put is dropped, `KSTASH_ERR_BUSY`):
 
 3. Refresh: re-read the manifest. Not found, or content invalid → create (10.6). A read error → the put fails
-   (`KSTASH_ERR_IO`); never a wipe on an error. Index not found or wrong size → rebuild from segments (§5); a read
-   error → the put fails. Open `seg.<active>` with `open_write` (not found → `create` it); `end` = its size rounded
-   up to 8 (skips a torn tail).
+   (`KSTASH_ERR_IO`); never a wipe on an error. Open `index.<index_id>` with `open_write`, every publish (the
+   handle's read view may hold a file removed or damaged since); not found or wrong size → rebuild from segments
+   (§5); a read error → the put fails. Open `seg.<active>` with `open_write` (not found → `create` it); `end` =
+   its size rounded up to 8 (skips a torn tail).
 4. Recheck each key with a get against the fresh view; drop those present; compact the buffer.
 5. Append in chunks: if `end ≥ S`, roll (10.4); a chunk is the records that start below `S`; stamp `gen`; one write
    per chunk at `end`.
-6. Choose a slot per record (§5); then promotions (§6).
+6. Append promotions (§6) and reserve their slots before choosing slots for new records (§5): a roll during the
+   append can make a promoted slot look dead.
 7. Write slots sorted by position; slots ≤ 4 KiB apart merge into one write of the current index bytes with the new
-   slots applied (I15). Why: on btrfs each write call and each dirtied page cost ~2–3 µs; 5,000 separate slot
-   writes took 15 ms, merged 8.4 ms (prototype).
+   slots applied, read and written through step 3's `open_write` handle (I15). Why: on btrfs each write call and
+   each dirtied page cost ~2–3 µs; 5,000 separate slot writes took 15 ms, merged 8.4 ms (prototype).
 8. Roll if `end ≥ S`; then rebuild if due (§5): after the roll, so slots its eviction just made dead aren't
    copied. Unlock.
 
@@ -317,16 +332,21 @@ bytes or unverifiable slots (misses).
 
 ### 10.4 Roll
 
+0. If `active + 1` would reach 2⁶³ (only a crafted manifest gets there), wipe (10.6) instead: no valid manifest
+   follows it (I10).
 1. If `sync_seal`: sync the active segment.
 2. Remove any `seg.<active+1>`, create it fresh.
-3. Sweep: list `v1/`; remove `seg.<g>` outside `[oldest, active+1]`, `index.<id>` other than `index_id`,
-   `manifest.tmp`; sum the live segments' sizes (saturating).
-4. `oldest'` = advance `oldest` while `sealed + S + index > B` or `active + 1 − oldest' ≥ 2¹⁴`.
+3. Sum the live segments' sizes (saturating).
+4. `oldest'` = advance `oldest` while `sealed + S + index + 64 > B` (64: the manifest) or
+   `active + 1 − oldest' ≥ 2¹⁴`.
 5. Write the manifest with `oldest'`, `active + 1`, the writer's `B` (10.7).
-6. Remove `seg.<oldest .. oldest'−1>`. Switch to the new segment.
+6. Sweep: list `v1/`; remove `seg.<g>` outside `[oldest', active+1]` (the evicted ones and orphans),
+   `index.<id>` other than `index_id`, `manifest.tmp`. Only now: the manifest that drops them is durable (I9).
+   Switch to the new segment.
 
 ### 10.5 Rebuild
 
+0. If `index_id + 1` would reach 2⁶³, wipe (10.6) instead (I10).
 1. Build the table in memory (§5).
 2. Remove any `index.<id+1>`; create it fresh; grow it to size; write the non-zero pages; sync it. No manifest
    names it yet, so no reader opens it; no temporary name needed.
@@ -344,7 +364,8 @@ create `index.1` as in 10.5 and a manifest with a fresh `epoch` (random from `io
 
 Remove `manifest.tmp`; create it; write 64 bytes; sync it; sync the directory (makes the files the manifest names,
 created since the last sync, durable: I10); rename to `manifest`; sync the directory (makes the switch durable
-before anything is unlinked: I9). Readers see the old or the new manifest, never a mix (rename is atomic).
+before anything is unlinked: I9). Readers see the old or the new manifest, never a mix (rename is atomic). A
+manifest that isn't valid (§3) is never written: the write fails instead (I10).
 
 ## 11. Crash and race safety
 
@@ -399,8 +420,9 @@ lock. `sync_seal` is for users who want a warm cache after power loss. On macOS 
 - A handle is used by one thread at a time; it may move between threads (`std::AnyThread`). Many handles, in one
   process or many, on one directory: each takes the `flock` on its own open of `write.lock`, so they exclude each
   other like processes.
-- A mapping is unmapped only between calls, once its file left the handle's view (10.2 step 1); so a long-lived
-  handle pins evicted files for at most one refresh interval.
+- A mapping is unmapped whenever the core closes its file, which is safe at any time: no view of a mapping
+  outlives a `read_at` (§15). The core closes a file once it left the handle's view (10.2 step 1, a writer's roll
+  or rebuild); so a long-lived handle pins evicted files for at most one refresh interval.
 - After `fork`, the child opens its own handle; using the parent's is undefined.
 
 ## 13. Kova API
@@ -410,8 +432,9 @@ The core is generic over the disk (§15) and every function takes `io: std::Io` 
 
 ```
 pub struct Options { pub budget: u64 = 256 MiB, pub lock_timeout: std::Duration = 1s, pub sync_seal: bool = false }
-pub enum OpenError { BadOptions, Io { error: std::IoError } }
-pub enum PutError { BadArguments, Busy, Io { error: std::IoError } }
+pub enum OpenError { BadOptions }
+pub enum ArgumentError { BadLengths }
+pub enum PutError { BadArguments, Busy, Io { cause: std::IoError } }
 pub struct Stats { ... }                                              // the fields of KstashStats (§14)
 pub fn Store<D: Disk>.open(disk: own D, opts: Options, io) Store<D>!OpenError
 pub fn (s: mut Store<D>)->get_many(keys: []u8, out: mut []u8, lens: mut []u32, io) usize!ArgumentError
@@ -422,7 +445,14 @@ pub fn (s: own Store<D>).close(io)                                    // publish
 
 `get_many` packs values in key order into `out`, sets `lens[i]` to the length or `MISS`, and returns how many keys
 it answered; it stops before a key whose candidate slot's `len` doesn't fit what's left of `out`.
-`out.len() ≥ MAX_VALUE` guarantees progress.
+`out.len() ≥ MAX_VALUE` guarantees progress. Bytes of `out` past the packed values are unspecified (a candidate
+that failed to verify may have been read there).
+
+- `open` fails on no I/O: a missing or unreadable store reads as empty (10.1). I/O and permission errors at open
+  come from the disk's constructor (creating `v1/`).
+- `put_many`: `lens.len()` = the number of keys and `Σ lens = values.len()`, else `BadArguments`. `get_many`:
+  `lens.len()` ≥ the number of keys, else `BadLengths`. Keys: a multiple of 32 bytes in both.
+- Stats count a roll, rebuild or wipe once its manifest is written, even if a later step of it fails.
 
 ## 14. C API
 
@@ -521,7 +551,7 @@ it passes back what the disk returned.
 
 `read_at` copies because the value is copied into the caller's buffer anyway: on `OsDisk` it is a copy out of the
 mapping, the same copy a view would need later; on `FsDisk` a `pread`. No view of a mapping exists outside
-`OsDisk`, which is what makes I12 hold by construction and unmapping between calls safe.
+`OsDisk`, which is what makes I12 hold by construction and unmapping whenever the core closes a file safe.
 
 ## 16. Tests
 

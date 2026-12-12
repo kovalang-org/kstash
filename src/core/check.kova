@@ -40,8 +40,9 @@ pub fn fmix64(k: u64) u64 {
     return h
 }
 
-// A key's slot fingerprint: its four words chained through `fmix64`; never 0 (0 marks an empty slot). `key` is 32
-// bytes: the caller's, checked at the API (another length is a bug here, not bad disk bytes).
+// A key's slot fingerprint: its four words chained through `fmix64`; never 0 (0 marks an empty slot). `key` is a
+// 32-byte slice (an API key, checked at the API, or a record header's key): another length is a bug here, not bad
+// disk bytes.
 pub fn fingerprint(key: []u8) u64 {
     if key.len() != 32 {
         panic("fingerprint: key of ${key.len()} bytes")

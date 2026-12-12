@@ -68,14 +68,16 @@ pub struct File implements std::Equality {
 // Everything the core asks of storage (`DESIGN.md` §15). Every method takes `io` last; `OsDisk` ignores it for
 // mapped reads.
 pub interface Disk {
-    // Opens for reading; null only if not found. `limit`: the largest end offset the core will read (a segment's
-    // reservation, an index's size).
+    // Opens for reading; null only if not found or not a regular file (foreign content, as in `list`). `limit`: the
+    // largest end offset the core will read (a segment's reservation, an index's size).
     fn (d: mut Self)->open_read(name: Name, limit: u64, io: std::Io) ?File!std::IoError
     // Fills `buf` whole from `off` (a copy, never a view). False: past EOF after one refresh of it, or past `limit`.
-    // An error: the I/O failed. Readers take both as a miss; a writer fails its put on an error, never wipes.
+    // An error: the I/O failed. Readers take both as a miss; a writer fails its put on an error, never wipes. After
+    // false or an error, the contents of `buf` are unspecified.
     fn (d: mut Self)->read_at(f: File, off: u64, buf: mut []u8, io: std::Io) bool!std::IoError
     fn (d: mut Self)->size(f: File, io: std::Io) u64!std::IoError
-    // Opens an existing file for `write_at`; `NotFound` if missing (never creates: that is `create`).
+    // Opens an existing file for `write_at` and `read_at` (no `limit`); `NotFound` if missing or not a regular file
+    // (never creates: that is `create`).
     fn (d: mut Self)->open_write(name: Name, io: std::Io) File!std::IoError
     // Removes any file of that name, then creates it empty and exclusively, open for `write_at`.
     fn (d: mut Self)->create(name: Name, io: std::Io) File!std::IoError
