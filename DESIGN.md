@@ -618,8 +618,9 @@ hit with no shared state: right bytes or a miss.
    and rebuilds); fill to 4.7 × `B` (flat publish cost, I8). 0 wrong reads, no `SIGBUS`/`SIGSEGV`/abort.
 6. **Bench and gate** (`bench/`): the build-cache workload (32-byte keys, values 200 B–16 KiB, median 423 B;
    K = 1, 4, 12 fresh processes; small and full store) against SQLite, LMDB, libmdbx on one host in one session.
-   Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; ≤ 4 KiB written per edit build;
-   0 wrong reads in every suite.
+   Gate: better than SQLite on every column, than LMDB on lookups; disk ≤ 1.1 × `B`; ≤ 4 KiB per edit build passed
+   to write syscalls (the process's `wchar` from open through close; after publish the bench rejects writable
+   shared data mappings, whose writes it can't count); 0 wrong reads in every suite.
 7. **Power loss on a real disk**: Linux `dm-log-writes` under the crash suite's writers; replay every prefix of
    the write log (or every flush/FUA point plus random ones); each image: opens, right bytes or misses, accepts
    puts. Also checks `OsDisk`'s syncs.
