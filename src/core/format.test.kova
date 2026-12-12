@@ -1,0 +1,519 @@
+// Format vectors and decoder fuzzing (`DESIGN.md` §3, §4, §5, §7; I2). Expected encodings and sizes come from
+// `tools/vectors.py`, a reference written from `DESIGN.md` alone; the range checks below are §3's table.
+
+import std::hex
+import std::random
+import std::testing
+
+// --- Manifest encoding ---
+
+const MANIFESTS: [_]Manifest = [
+    Manifest{ log2_slots: 10, epoch: 0, oldest: 1, active: 1, index_id: 1, budget: 1048576 },
+    Manifest{
+        log2_slots: 13,
+        epoch: 0x0123456789abcdef,
+        oldest: 5,
+        active: 9,
+        index_id: 2,
+        budget: 268435456,
+    },
+    Manifest{
+        log2_slots: 24,
+        epoch: 0xffffffffffffffff,
+        oldest: 70000,
+        active: 86383,
+        index_id: 77,
+        budget: 68719476736,
+    },
+]
+
+// MANIFESTS[i].encode() in hex.
+const ENCODED: [_]String = [
+    "4b53544153480000010000000a000000000000000000000001000000000000000100000000000000010000000000000000001000000000002325e85a6ebc3ad6",
+    "4b53544153480000010000000d000000efcdab89674523010500000000000000090000000000000002000000000000000000001000000000c3ac273b2294229d",
+    "4b535441534800000100000018000000ffffffffffffffff70110100000000006f510100000000004d000000000000000000000010000000799244c10e1cfaf4",
+]
+
+test "Manifest.encode vectors, and decode inverts them" {
+    for i, m in MANIFESTS {
+        let want: List<u8> = try hex::decode(ENCODED[i])
+        let got: [64]u8 = m.encode()
+        testing::expect(got == want)
+        testing::expect(Manifest.decode(want) == m)
+    }
+}
+
+// §3's "valid when" column, written out independently of `Manifest.valid`.
+fn (m: Manifest).spec_valid() bool {
+    if m.log2_slots < 10 || m.log2_slots > 24 || m.oldest < 1 || m.index_id < 1 {
+        return false
+    }
+    if m.budget < 1048576 || m.budget > 68719476736 {
+        return false
+    }
+    // oldest ≤ active < oldest + 2^14, in unbounded arithmetic.
+    return m.oldest <= m.active && m.active - m.oldest < 16384
+}
+
+// Field values around every bound of §3, plus noise.
+fn edge_u64(rng: mut random::PredictableGenerator) u64 {
+    let edges: [_]u64 = [
+        0,
+        1,
+        2,
+        9,
+        10,
+        24,
+        25,
+        16383,
+        16384,
+        65535,
+        65536,
+        1048575,
+        1048576,
+        68719476736,
+        68719476737,
+        0x7fffffffffffffff,
+        0xfffffffffffffffe,
+        0xffffffffffffffff,
+    ]
+    if rng->below(u64(4)) == 0 {
+        return rng->next_u64()
+    }
+    return edges[rng->below(edges.len())]
+}
+
+// A valid manifest with each field, by chance, moved to or past one of its bounds.
+fn edge_manifest(rng: mut random::PredictableGenerator) Manifest {
+    var m: Manifest = valid_manifest(mut rng)
+    if rng->below(u64(4)) == 0 {
+        m.log2_slots = u32.wrap(edge_u64(mut rng))
+    }
+    if rng->below(u64(4)) == 0 {
+        m.oldest = edge_u64(mut rng)
+    }
+    if rng->below(u64(3)) == 0 {
+        // The window's width around its bound, or an unrelated `active`.
+        let widths: [_]u64 = [0, 1, 16382, 16383, 16384, 16385, 0xffffffffffffffff]
+        m.active = m.oldest +% widths[rng->below(widths.len())]
+    } else if rng->below(u64(4)) == 0 {
+        m.active = edge_u64(mut rng)
+    }
+    if rng->below(u64(4)) == 0 {
+        m.index_id = edge_u64(mut rng)
+    }
+    if rng->below(u64(4)) == 0 {
+        m.budget = edge_u64(mut rng)
+    }
+    return m
+}
+
+// A valid manifest drawn across the whole valid range.
+fn valid_manifest(rng: mut random::PredictableGenerator) Manifest {
+    let oldest: u64 = 1 + rng->below(u64.MAX - 16384)
+    return Manifest{
+        log2_slots: 10 + rng->below(u32(15)),
+        epoch: rng->next_u64(),
+        oldest: oldest,
+        active: oldest + rng->below(u64(16384)),
+        index_id: 1 + rng->below(u64.MAX),
+        budget: 1048576 + rng->below(68719476736 - 1048576 + 1),
+    }
+}
+
+// What every decoder result must satisfy: decode ⇒ valid, and encoding it gives back the same bytes.
+fn expect_decode_sound(b: []u8) {
+    let m: ?Manifest = Manifest.decode(b)
+    if m == null {
+        return
+    }
+    testing::expect(m.spec_valid())
+    testing::expect(m.valid())
+    let again: [64]u8 = m.encode()
+    testing::expect(again == b)
+}
+
+test "Manifest decode(encode(m)) = m for valid manifests" {
+    var rng = random::PredictableGenerator.new(1)
+    for _ in 0..<5000 {
+        let m: Manifest = valid_manifest(mut rng)
+        testing::expect(m.spec_valid())
+        testing::expect(Manifest.decode(m.encode()) == m)
+    }
+}
+
+// Correctly checksummed manifests with fields at and around every bound: decode accepts exactly §3's valid ones.
+test "fuzz: Manifest.decode accepts exactly the valid field ranges" {
+    var rng = random::PredictableGenerator.new(2)
+    var accepted: u64 = 0
+    for _ in 0..<20000 {
+        let m: Manifest = edge_manifest(mut rng)
+        let b: [64]u8 = m.encode()
+        let got: ?Manifest = Manifest.decode(b)
+        if m.spec_valid() {
+            testing::expect(got == m)
+            accepted += 1
+        } else {
+            testing::expect(got == null)
+        }
+        testing::expect(m.valid() == m.spec_valid())
+    }
+    // The generator reaches both sides.
+    testing::expect(accepted > 2000 && accepted < 18000)
+}
+
+// A wrong magic or version is no manifest, even with a matching check.
+test "fuzz: Manifest.decode rejects another magic or version" {
+    var rng = random::PredictableGenerator.new(3)
+    for _ in 0..<5000 {
+        var b: [64]u8 = valid_manifest(mut rng).encode()
+        let at: usize = rng->below(usize(12))
+        let bit: u8 = u8(1) << u8.wrap(rng->below(u64(8)))
+        b[at] ^= bit
+        b[56..<64] = u64.to_little_endian(check64(b[0..<32], b[32..<56]))
+        testing::expect(Manifest.decode(b) == null)
+    }
+}
+
+test "fuzz: Manifest.decode on mutated manifests: no panic, decode ⇒ valid, encode∘decode = id" {
+    var rng = random::PredictableGenerator.new(4)
+    for _ in 0..<20000 {
+        var b: [64]u8 = valid_manifest(mut rng).encode()
+        let flips: u64 = 1 + rng->below(u64(4))
+        for _ in 0..<flips {
+            let at: usize = rng->below(usize(64))
+            match rng->below(u64(3)) {
+                0 => b[at] ^= u8(1) << u8.wrap(rng->below(u64(8)))
+                1 => b[at] = u8.wrap(rng->next_u64())
+                _ => b[at] = 0
+            }
+        }
+        expect_decode_sound(b)
+    }
+}
+
+test "fuzz: Manifest.decode on random bytes of any length: no panic, sound" {
+    var rng = random::PredictableGenerator.new(5)
+    var buf: [130]u8 = [130]u8.filled(0)
+    for i in 0..<20000 {
+        let n: usize = rng->below(usize(131))
+        for j in 0..<n {
+            buf[j] = u8.wrap(rng->next_u64())
+        }
+        // Every fourth case keeps a real manifest's prefix, to get past the magic.
+        if i % 4 == 0 && n >= 16 {
+            let real: [64]u8 = valid_manifest(mut rng).encode()
+            buf[0..<16] = real[0..<16]
+        }
+        expect_decode_sound(buf[..<n])
+        if n != 64 {
+            testing::expect(Manifest.decode(buf[..<n]) == null)
+        }
+    }
+}
+
+test "Manifest.decode: a valid manifest inside a longer or shorter buffer is no manifest" {
+    let good: [64]u8 = MANIFESTS[0].encode()
+    var long: [65]u8 = [65]u8.filled(0)
+    long[0..<64] = good
+    testing::expect(Manifest.decode(long) == null)
+    testing::expect(Manifest.decode(good[..<63]) == null)
+    testing::expect(Manifest.decode(good) == MANIFESTS[0])
+}
+
+// --- Slot location word (§3 Slot, word 1) ---
+
+test "pack_loc puts gen16, off8 and len where §3 says" {
+    testing::expect(pack_loc(0x1234, 40, 7) == ((u64(0x1234) << 48) | (u64(5) << 20) | 7))
+    testing::expect(pack_loc(0xabcd, 0x7ffffff8, 0xfffff) == 0xabcdffffffffffff)
+    testing::expect(pack_loc(0, 0, 0) == 0)
+    // Only the low 16 bits of the gen are stored.
+    testing::expect(pack_loc(0x123456789, 8, 1) == pack_loc(0x6789, 8, 1))
+    testing::expect(pack_loc(0xffffffffffffffff, 0, 0) == 0xffff000000000000)
+}
+
+test "pack_loc round trips across gens, offsets below 2 GiB and value lengths" {
+    let gens: [_]u64 = [0, 1, 0xffff, 0x10000, 0x10001, 0xffffffffffffffff]
+    let offs: [_]u64 = [0, 8, 4096, 0x7ffffff0, 0x7ffffff8]
+    let lens: [_]u32 = [0, 1, 423, MAX_VALUE - 1, MAX_VALUE]
+    for g in gens {
+        for o in offs {
+            for l in lens {
+                let loc: u64 = pack_loc(g, o, l)
+                testing::expect(loc_gen16(loc) == (g & 0xffff))
+                testing::expect(loc_off(loc) == o)
+                testing::expect(loc_len(loc) == l)
+            }
+        }
+    }
+    var rng = random::PredictableGenerator.new(6)
+    for _ in 0..<20000 {
+        let g: u64 = rng->next_u64()
+        let o: u64 = rng->below(u64(0x10000000)) * 8
+        let l: u32 = rng->below(MAX_VALUE + 1)
+        let loc: u64 = pack_loc(g, o, l)
+        testing::expect(loc_gen16(loc) == (g & 0xffff) && loc_off(loc) == o && loc_len(loc) == l)
+        testing::expect(pack_loc(loc_gen16(loc), loc_off(loc), loc_len(loc)) == loc)
+    }
+}
+
+// A slot word read from disk is garbage until verified: decoding never panics and stays in range.
+test "fuzz: loc_* on any word: no panic, fields in range, repack = id" {
+    var rng = random::PredictableGenerator.new(7)
+    for i in 0..<20000 {
+        var loc: u64 = rng->next_u64()
+        if i == 0 {
+            loc = 0xffffffffffffffff
+        }
+        testing::expect(loc_gen16(loc) <= 0xffff)
+        testing::expect(loc_off(loc) < 0x80000000 && loc_off(loc) % 8 == 0)
+        testing::expect(loc_len(loc) <= MAX_VALUE)
+        testing::expect(pack_loc(loc_gen16(loc), loc_off(loc), loc_len(loc)) == loc)
+    }
+}
+
+// --- Sizes (§3 Record, §5 Size, §7) ---
+
+test "record_size: 48-byte header + value, padded to 8" {
+    testing::expect(record_size(0) == 48)
+    testing::expect(record_size(1) == 56)
+    testing::expect(record_size(7) == 56)
+    testing::expect(record_size(8) == 56)
+    testing::expect(record_size(9) == 64)
+    testing::expect(record_size(423) == 472)
+    testing::expect(record_size(MAX_VALUE) == 1048624)
+    // A garbage length from disk doesn't overflow.
+    testing::expect(record_size(u32.MAX) == 4294967344)
+    for len in 0..<4096 {
+        let r: u64 = record_size(u32(len))
+        testing::expect(r % 8 == 0 && r >= 48 + u64(len) && r < 56 + u64(len))
+    }
+}
+
+test "segment_reservation and index_bytes" {
+    // §7: S + 1 MiB + 48 B (the page rounding is the mapping's).
+    testing::expect(segment_reservation(65536) == 65536 + 1048576 + 48)
+    // §3: (nslots + 128) × 16.
+    testing::expect(index_bytes(10) == (1024 + 128) * 16)
+    testing::expect(index_bytes(24) == (16777216 + 128) * 16)
+}
+
+struct SizeCase {
+    budget: u64,
+    segment: u64,
+    max_log2: u32,
+    initial_log2: u32,
+}
+
+const SIZES: [_]SizeCase = [
+    SizeCase{ budget: 1048576, segment: 65536, max_log2: 13, initial_log2: 11 },
+    SizeCase{ budget: 1048577, segment: 65536, max_log2: 13, initial_log2: 11 },
+    SizeCase{ budget: 1049600, segment: 65536, max_log2: 13, initial_log2: 12 },
+    SizeCase{ budget: 1051648, segment: 65536, max_log2: 13, initial_log2: 12 },
+    SizeCase{ budget: 1572864, segment: 65536, max_log2: 13, initial_log2: 12 },
+    SizeCase{ budget: 2097151, segment: 65536, max_log2: 13, initial_log2: 12 },
+    SizeCase{ budget: 2097152, segment: 65536, max_log2: 14, initial_log2: 12 },
+    SizeCase{ budget: 2097153, segment: 65536, max_log2: 14, initial_log2: 12 },
+    SizeCase{ budget: 3145728, segment: 65536, max_log2: 14, initial_log2: 13 },
+    SizeCase{ budget: 4194303, segment: 65536, max_log2: 14, initial_log2: 13 },
+    SizeCase{ budget: 4194304, segment: 131072, max_log2: 15, initial_log2: 13 },
+    SizeCase{ budget: 4194305, segment: 131072, max_log2: 15, initial_log2: 13 },
+    SizeCase{ budget: 6291456, segment: 131072, max_log2: 15, initial_log2: 14 },
+    SizeCase{ budget: 8388607, segment: 131072, max_log2: 15, initial_log2: 14 },
+    SizeCase{ budget: 8388608, segment: 262144, max_log2: 16, initial_log2: 14 },
+    SizeCase{ budget: 8388609, segment: 262144, max_log2: 16, initial_log2: 14 },
+    SizeCase{ budget: 12582912, segment: 262144, max_log2: 16, initial_log2: 15 },
+    SizeCase{ budget: 16777215, segment: 262144, max_log2: 16, initial_log2: 15 },
+    SizeCase{ budget: 16777216, segment: 524288, max_log2: 17, initial_log2: 15 },
+    SizeCase{ budget: 16777217, segment: 524288, max_log2: 17, initial_log2: 15 },
+    SizeCase{ budget: 25165824, segment: 524288, max_log2: 17, initial_log2: 16 },
+    SizeCase{ budget: 33554431, segment: 524288, max_log2: 17, initial_log2: 16 },
+    SizeCase{ budget: 33554432, segment: 1048576, max_log2: 18, initial_log2: 16 },
+    SizeCase{ budget: 33554433, segment: 1048576, max_log2: 18, initial_log2: 16 },
+    SizeCase{ budget: 50331648, segment: 1048576, max_log2: 18, initial_log2: 17 },
+    SizeCase{ budget: 67108863, segment: 1048576, max_log2: 18, initial_log2: 17 },
+    SizeCase{ budget: 67108864, segment: 2097152, max_log2: 19, initial_log2: 17 },
+    SizeCase{ budget: 67108865, segment: 2097152, max_log2: 19, initial_log2: 17 },
+    SizeCase{ budget: 100663296, segment: 2097152, max_log2: 19, initial_log2: 18 },
+    SizeCase{ budget: 134217727, segment: 2097152, max_log2: 19, initial_log2: 18 },
+    SizeCase{ budget: 134217728, segment: 4194304, max_log2: 20, initial_log2: 18 },
+    SizeCase{ budget: 134217729, segment: 4194304, max_log2: 20, initial_log2: 18 },
+    SizeCase{ budget: 201326592, segment: 4194304, max_log2: 20, initial_log2: 19 },
+    SizeCase{ budget: 268435455, segment: 4194304, max_log2: 20, initial_log2: 19 },
+    SizeCase{ budget: 268435456, segment: 8388608, max_log2: 21, initial_log2: 19 },
+    SizeCase{ budget: 268435457, segment: 8388608, max_log2: 21, initial_log2: 19 },
+    SizeCase{ budget: 402653184, segment: 8388608, max_log2: 21, initial_log2: 20 },
+    SizeCase{ budget: 536870911, segment: 8388608, max_log2: 21, initial_log2: 20 },
+    SizeCase{ budget: 536870912, segment: 16777216, max_log2: 22, initial_log2: 20 },
+    SizeCase{ budget: 536870913, segment: 16777216, max_log2: 22, initial_log2: 20 },
+    SizeCase{ budget: 805306368, segment: 16777216, max_log2: 22, initial_log2: 21 },
+    SizeCase{ budget: 1073741823, segment: 16777216, max_log2: 22, initial_log2: 21 },
+    SizeCase{ budget: 1073741824, segment: 33554432, max_log2: 23, initial_log2: 21 },
+    SizeCase{ budget: 1073741825, segment: 33554432, max_log2: 23, initial_log2: 21 },
+    SizeCase{ budget: 1610612736, segment: 33554432, max_log2: 23, initial_log2: 22 },
+    SizeCase{ budget: 2147483647, segment: 33554432, max_log2: 23, initial_log2: 22 },
+    SizeCase{ budget: 2147483648, segment: 67108864, max_log2: 24, initial_log2: 22 },
+    SizeCase{ budget: 2147483649, segment: 67108864, max_log2: 24, initial_log2: 22 },
+    SizeCase{ budget: 3221225472, segment: 67108864, max_log2: 24, initial_log2: 23 },
+    SizeCase{ budget: 4294967295, segment: 67108864, max_log2: 24, initial_log2: 23 },
+    SizeCase{ budget: 4294967296, segment: 67108864, max_log2: 24, initial_log2: 23 },
+    SizeCase{ budget: 4294967297, segment: 67108864, max_log2: 24, initial_log2: 23 },
+    SizeCase{ budget: 6442450944, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 8589934591, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 8589934592, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 8589934593, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 12884901888, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 17179869183, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 17179869184, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 17179869185, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 25769803776, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 34359738367, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 34359738368, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 34359738369, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 51539607552, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 68719476735, segment: 67108864, max_log2: 24, initial_log2: 24 },
+    SizeCase{ budget: 68719476736, segment: 67108864, max_log2: 24, initial_log2: 24 },
+]
+
+test "segment_size vectors at every power-of-two edge" {
+    for c in SIZES {
+        testing::expect(segment_size(c.budget) == c.segment)
+    }
+}
+
+// KNOWN MISMATCH, expected to fail until the code and DESIGN.md agree (then drop `panics`): §5 caps the index at
+// 16 × nslots ≤ min(B / 8, 256 MiB), so B = 1 MiB → 2^13 and B = 2 GiB → 2^24 (§5's own example); the code counts
+// the 128 tail slots against B / 8 (not against 256 MiB), which halves the cap at every power-of-two budget
+// (B = 256 MiB, the default: 2^20 instead of 2^21).
+test "max_log2_slots vectors at every power-of-two edge" panics "expect failed" {
+    for c in SIZES {
+        testing::expect(max_log2_slots(c.budget) == c.max_log2)
+    }
+}
+
+test "initial_log2_slots vectors" {
+    for c in SIZES {
+        testing::expect(initial_log2_slots(c.budget) == c.initial_log2)
+    }
+}
+
+struct SlotsCase {
+    entries: u64,
+    budget: u64,
+    want: u32,
+}
+
+const SLOTS: [_]SlotsCase = [
+    SlotsCase{ entries: 0, budget: 1048576, want: 10 },
+    SlotsCase{ entries: 1, budget: 1048576, want: 10 },
+    SlotsCase{ entries: 409, budget: 1048576, want: 10 },
+    SlotsCase{ entries: 410, budget: 1048576, want: 11 },
+    SlotsCase{ entries: 819, budget: 1048576, want: 11 },
+    SlotsCase{ entries: 820, budget: 1048576, want: 12 },
+    SlotsCase{ entries: 1000, budget: 1048576, want: 12 },
+    SlotsCase{ entries: 3276, budget: 1073741824, want: 13 },
+    SlotsCase{ entries: 3277, budget: 1073741824, want: 14 },
+    SlotsCase{ entries: 3278, budget: 1073741824, want: 14 },
+    SlotsCase{ entries: 6710886, budget: 2147483648, want: 24 },
+    SlotsCase{ entries: 6710887, budget: 2147483648, want: 24 },
+    SlotsCase{ entries: 6710886, budget: 2147483647, want: 23 },
+    SlotsCase{ entries: 1099511627776, budget: 68719476736, want: 24 },
+]
+
+// KNOWN MISMATCH, expected to fail until the code and DESIGN.md agree (then drop `panics`): §5 asks for the power
+// of two ≥ 2.5 × entries; the code rounds 2.5 × entries down first, so 3,277 entries (8,192.5) get 2^13 slots.
+test "log2_slots_for vectors" panics "expect failed" {
+    for c in SLOTS {
+        testing::expect(log2_slots_for(c.entries, c.budget) == c.want)
+    }
+}
+
+// Properties of §5's sizing over the whole budget range: within [2^10, 2^24], the index within min(B/8, 256 MiB)
+// counting 16 bytes per slot, and the segment a power of two within [64 KiB, 64 MiB] and ≤ B/32 when B allows.
+test "sizing properties across budgets" {
+    var rng = random::PredictableGenerator.new(8)
+    for _ in 0..<20000 {
+        let b: u64 = MIN_BUDGET + rng->below(MAX_BUDGET - MIN_BUDGET + 1)
+        let s: u64 = segment_size(b)
+        testing::expect(s >= 65536 && s <= 67108864 && (s & (s - 1)) == 0)
+        testing::expect(s <= b / 32 || s == 65536)
+        testing::expect(s * 2 > b / 32 || s == 67108864)
+        let top: u32 = max_log2_slots(b)
+        testing::expect(top >= MIN_LOG2_SLOTS && top <= MAX_LOG2_SLOTS)
+        testing::expect((u64(1) << u64(top)) * 16 <= b / 8)
+        let init: u32 = initial_log2_slots(b)
+        testing::expect(init >= MIN_LOG2_SLOTS && init <= top)
+        let entries: u64 = rng->below(u64(1) << 26)
+        let l: u32 = log2_slots_for(entries, b)
+        testing::expect(l >= MIN_LOG2_SLOTS && l <= top)
+        // Either 2.5 × entries fits, or the cap stopped it.
+        testing::expect((u64(1) << u64(l)) * 2 >= entries * 5 || l == top)
+    }
+}
+
+// --- Window resolution (§4) ---
+
+fn window(oldest: u64, active: u64) Manifest {
+    return Manifest{
+        log2_slots: 10,
+        epoch: 0,
+        oldest: oldest,
+        active: active,
+        index_id: 1,
+        budget: 1048576,
+    }
+}
+
+test "resolve at the window's edges and across 16-bit wraparound" {
+    let one: Manifest = window(1, 1)
+    testing::expect(one.resolve(1) == 1)
+    testing::expect(one.resolve(0) == null)
+    testing::expect(one.resolve(2) == null)
+    testing::expect(one.resolve(0xffff) == null)
+    // A window straddling a multiple of 2^16.
+    let w: Manifest = window(65530, 65550)
+    testing::expect(w.resolve(65529) == null)
+    testing::expect(w.resolve(65530) == 65530)
+    testing::expect(w.resolve(65535) == 65535)
+    testing::expect(w.resolve(0) == 65536)
+    testing::expect(w.resolve(14) == 65550)
+    testing::expect(w.resolve(15) == null)
+    // The widest window: 2^14 gens.
+    let wide: Manifest = window(100000, 100000 + 16383)
+    testing::expect(wide.resolve(100000 & 0xffff) == 100000)
+    testing::expect(wide.resolve((100000 + 16383) & 0xffff) == 100000 + 16383)
+    testing::expect(wide.resolve((100000 + 16384) & 0xffff) == null)
+    testing::expect(wide.resolve((100000 - 1) & 0xffff) == null)
+}
+
+// For a window, every gen16 resolves to the one live gen with those low bits, or to null when there is none.
+fn (m: Manifest).expect_window_exact() {
+    var live: u64 = 0
+    for gen16 in 0..<u64(65536) {
+        let g: ?u64 = m.resolve(gen16)
+        if g != null {
+            testing::expect(g >= m.oldest && g <= m.active)
+            testing::expect((g & 0xffff) == gen16)
+            live += 1
+        }
+    }
+    testing::expect(live == m.active - m.oldest + 1)
+}
+
+test "resolve is exact for random windows" {
+    var rng = random::PredictableGenerator.new(9)
+    for _ in 0..<40 {
+        let oldest: u64 = 1 + rng->below(u64(1) << 40)
+        window(oldest, oldest + rng->below(u64(16384))).expect_window_exact()
+    }
+}
+
+// §4's g = oldest + ((gen16 − oldest) mod 2^16) is unbounded arithmetic: near u64.MAX it must not wrap back
+// into the window. Only a manifest from disk can put `oldest` there; I2 says it then reads as misses, never
+// as a segment outside the window.
+// KNOWN MISMATCH, expected to fail until the code agrees (then drop `panics`): the code's `+%` wraps, so with
+// oldest = 2^64 − 21 a gen16 of 0 resolves to gen 0, outside the window.
+test "resolve near the top of the u64 range" panics "expect failed" {
+    window(0xffffffffffffffff - 20, 0xffffffffffffffff - 10).expect_window_exact()
+    window(0xffffffffffffffff - 16383, 0xffffffffffffffff).expect_window_exact()
+}

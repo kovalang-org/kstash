@@ -1,0 +1,204 @@
+// Directory names (`DESIGN.md` §2): `<id>`, `<gen>` are decimal u64 with no leading zeros; any other spelling, and
+// `write.lock`, is not kstash's. Directory entries are untrusted bytes (I2): parsing never panics.
+
+import std::random
+import std::testing
+
+test "Name.text spells §2's names" {
+    testing::expect(Name.Manifest.text() == "manifest")
+    testing::expect(Name.ManifestTmp.text() == "manifest.tmp")
+    testing::expect(Name.Index{ id: 1 }.text() == "index.1")
+    testing::expect(Name.Index{ id: 42 }.text() == "index.42")
+    testing::expect(Name.Segment{ gen: 0 }.text() == "seg.0")
+    testing::expect(Name.Segment{ gen: 10 }.text() == "seg.10")
+    testing::expect(Name.Segment{ gen: 0xffffffffffffffff }.text() == "seg.18446744073709551615")
+}
+
+test "Name.parse accepts kstash's spellings" {
+    testing::expect(Name.parse("manifest") == Name.Manifest)
+    testing::expect(Name.parse("manifest.tmp") == Name.ManifestTmp)
+    testing::expect(Name.parse("index.1") == Name.Index{ id: 1 })
+    testing::expect(Name.parse("index.0") == Name.Index{ id: 0 })
+    testing::expect(Name.parse("seg.0") == Name.Segment{ gen: 0 })
+    testing::expect(Name.parse("seg.1234567890") == Name.Segment{ gen: 1234567890 })
+    testing::expect(
+        Name.parse("seg.18446744073709551615") == Name.Segment{ gen: 0xffffffffffffffff },
+    )
+    testing::expect(
+        Name.parse("index.18446744073709551615") == Name.Index{ id: 0xffffffffffffffff },
+    )
+}
+
+const FOREIGN: [_]String = [
+    "",
+    "write.lock",
+    // overflow
+    "seg.18446744073709551616",
+    "seg.99999999999999999999",
+    "index.100000000000000000000",
+    "seg.000000000000000000001",
+    // leading zeros, signs, other number syntax
+    "seg.00",
+    "seg.01",
+    "index.007",
+    "seg.+1",
+    "seg.-1",
+    "seg.-0",
+    "index.+0",
+    "seg.0x10",
+    "seg.1e3",
+    "seg.1_000",
+    "seg.1.0",
+    // empty or partial numbers, stray bytes
+    "seg.",
+    "index.",
+    "seg",
+    "index",
+    "seg.1 ",
+    " seg.1",
+    "seg. 1",
+    "seg.1\n",
+    "seg.1\u{0}",
+    "seg.\u{0}1",
+    "seg.1x",
+    "seg.\u{661}",
+    // other names around kstash's
+    "SEG.1",
+    "Seg.1",
+    "segment.1",
+    "seg_1",
+    "seg..1",
+    "seg.1.tmp",
+    "index.1.tmp",
+    "Manifest",
+    "manifest.",
+    "manifest.tmp.",
+    "manifest.tmp2",
+    "manifest2",
+    "manifest.lock",
+    "write.lock.1",
+    ".manifest",
+    "manifes",
+    "v1",
+    ".",
+    "..",
+]
+
+test "Name.parse rejects foreign names and other spellings" {
+    for s in FOREIGN {
+        let got: ?Name = Name.parse(s)
+        testing::expect(got == null)
+    }
+}
+
+test "Name.text and Name.parse round trip" {
+    let edges: [_]u64 = [
+        0,
+        1,
+        9,
+        10,
+        99,
+        100,
+        0xffffffff,
+        0x100000000,
+        9999999999999999999,
+        0xfffffffffffffffe,
+        0xffffffffffffffff,
+    ]
+    var rng = random::PredictableGenerator.new(10)
+    for i in 0..<20000 {
+        var n: u64 = rng->next_u64() >> u64.wrap(rng->below(u64(64)))
+        if i < edges.len() {
+            n = edges[i]
+        }
+        let idx = Name.Index{ id: n }
+        testing::expect(Name.parse(idx.text()) == idx)
+        let seg = Name.Segment{ gen: n }
+        testing::expect(Name.parse(seg.text()) == seg)
+    }
+    testing::expect(Name.parse(Name.Manifest.text()) == Name.Manifest)
+    testing::expect(Name.parse(Name.ManifestTmp.text()) == Name.ManifestTmp)
+}
+
+// §2's rule written out independently: digits only, no leading zero, at most u64.MAX.
+fn spec_decimal(s: []u8) bool {
+    if s.len() == 0 || s.len() > 20 || (s.len() > 1 && s[0] == '0') {
+        return false
+    }
+    for b in s {
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    if s.len() < 20 {
+        return true
+    }
+    // 20 digits: compare with u64.MAX's spelling byte by byte.
+    let max: String = "18446744073709551615"
+    for i in 0..<20 {
+        if s[i] != max[i] {
+            return s[i] < max[i]
+        }
+    }
+    return true
+}
+
+fn spec_is_kstash(s: []u8) bool {
+    let text = String.over(s)
+    if text == "manifest" || text == "manifest.tmp" {
+        return true
+    }
+    if text.starts_with("index.") {
+        return spec_decimal(s[6..])
+    }
+    if text.starts_with("seg.") {
+        return spec_decimal(s[4..])
+    }
+    return false
+}
+
+// Names built to sit near the rules (a kstash prefix, digits, signs, zeros, dots, NUL, non-ASCII), or random bytes.
+fn fuzz_name(rng: mut random::PredictableGenerator) List<u8> {
+    let prefixes: [_]String = [
+        "seg.",
+        "index.",
+        "manifest",
+        "manifest.tmp",
+        "write.lock",
+        "seg",
+        "index",
+        "",
+        "x",
+    ]
+    let alphabet: String = "0123456789000111999+-. x\u{0}\u{ff}"
+    var out = List<u8>.new()
+    if rng->below(u64(8)) == 0 {
+        let n: u64 = rng->below(u64(32))
+        for _ in 0..<n {
+            out->push(u8.wrap(rng->next_u64()))
+        }
+        return out
+    }
+    out->append(prefixes[rng->below(prefixes.len())])
+    let n: u64 = rng->below(u64(24))
+    for _ in 0..<n {
+        out->push(alphabet[rng->below(alphabet.len())])
+    }
+    return out
+}
+
+test "fuzz: Name.parse on near-miss and random names: no panic, exactly §2's spellings, one spelling per name" {
+    var rng = random::PredictableGenerator.new(11)
+    var accepted: u64 = 0
+    for _ in 0..<50000 {
+        let bytes: List<u8> = fuzz_name(mut rng)
+        let s = String.over(bytes)
+        let got: ?Name = Name.parse(s)
+        testing::expect((got != null) == spec_is_kstash(bytes))
+        if got != null {
+            testing::expect(got.text() == s)
+            accepted += 1
+        }
+    }
+    testing::expect(accepted > 1000)
+}

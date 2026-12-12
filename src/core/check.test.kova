@@ -1,0 +1,156 @@
+// Checksum and fingerprint vectors. Every expected value comes from `tools/vectors.py`, a reference written from
+// `DESIGN.md` §3 and §8 alone; run it to regenerate them.
+
+import std::testing
+
+// The vectors' input bytes: byte i = (i * 167 + (i >> 8) * 13 + seed) mod 256, as `pattern` in `tools/vectors.py`.
+fn pattern(n: usize, seed: u64) List<u8> {
+    var out = List<u8>.new()
+    for i in 0..<n {
+        out->push(u8.wrap(u64(i) * 167 + (u64(i) >> 8) * 13 + seed))
+    }
+    return out
+}
+
+struct FmixCase {
+    k: u64,
+    want: u64,
+}
+
+const FMIX: [_]FmixCase = [
+    FmixCase{ k: 0x0000000000000000, want: 0x0000000000000000 },
+    FmixCase{ k: 0x0000000000000001, want: 0xb456bcfc34c2cb2c },
+    FmixCase{ k: 0x0000000000000002, want: 0x3abf2a20650683e7 },
+    FmixCase{ k: 0x8000000000000000, want: 0x8f780810af31a493 },
+    FmixCase{ k: 0xffffffffffffffff, want: 0x64b5720b4b825f21 },
+    FmixCase{ k: 0x9e3779b97f4a7c15, want: 0x9ca066f1a4ab2eea },
+    FmixCase{ k: 0x0123456789abcdef, want: 0x87cbfbfe89022cea },
+]
+
+test "fmix64 vectors" {
+    for c in FMIX {
+        testing::expect(fmix64(c.k) == c.want)
+    }
+}
+
+// Key = pattern(32, seed).
+struct FpCase {
+    seed: u64,
+    want: u64,
+}
+
+const FINGERPRINTS: [_]FpCase = [
+    FpCase{ seed: 0, want: 0x996574b5faaefa50 },
+    FpCase{ seed: 1, want: 0x248157df75869e53 },
+    FpCase{ seed: 2, want: 0xa0ba9f49b43fa5f0 },
+    FpCase{ seed: 3, want: 0x9ab143e1479964b5 },
+    FpCase{ seed: 4, want: 0x1fa63086fc24eb3f },
+    FpCase{ seed: 5, want: 0x2d5c592a9fff57a5 },
+    FpCase{ seed: 6, want: 0x4b00e0e329b58431 },
+    FpCase{ seed: 7, want: 0x53b37f250de558f5 },
+]
+
+test "fingerprint vectors" {
+    for c in FINGERPRINTS {
+        testing::expect(fingerprint(pattern(32, c.seed)) == c.want)
+    }
+    testing::expect(fingerprint([32]u8.filled(0xff)) == 0xdfb0961f6f1468f5)
+}
+
+test "fingerprint of the zero key is 1, not the empty slot's 0" {
+    // fmix64(0) = 0, so the chain over four zero words gives 0.
+    testing::expect(fingerprint([32]u8.filled(0)) == 1)
+}
+
+test "fingerprint keeps permuted and repeated words apart" {
+    let key: List<u8> = pattern(32, 3)
+    var swapped: [32]u8 = [32]u8.filled(0)
+    swapped[0..<8] = key[8..<16]
+    swapped[8..<16] = key[0..<8]
+    swapped[16..<32] = key[16..<32]
+    testing::expect(fingerprint(swapped) != fingerprint(key))
+    var twice: [32]u8 = [32]u8.filled(0)
+    twice[0..<8] = key[0..<8]
+    twice[8..<16] = key[0..<8]
+    testing::expect(fingerprint(twice) != fingerprint([32]u8.filled(0)))
+}
+
+// m = pattern(32 + rest, 5), split as head = m[..<32], rest = m[32..]; `crc` is CRC32C of m.
+struct MixCase {
+    rest: usize,
+    crc: u32,
+    mix: u32,
+}
+
+const MIXES: [_]MixCase = [
+    MixCase{ rest: 0, crc: 0xafc4e5db, mix: 0xc6faf2d2 },
+    MixCase{ rest: 1, crc: 0xce496122, mix: 0x4a77c44b },
+    MixCase{ rest: 7, crc: 0x22db974b, mix: 0x08dec5f8 },
+    MixCase{ rest: 8, crc: 0xdd948da4, mix: 0x8e1f71fd },
+    MixCase{ rest: 9, crc: 0x98076ed9, mix: 0xb519f748 },
+    MixCase{ rest: 24, crc: 0xd80a0d27, mix: 0x379b82e8 },
+    MixCase{ rest: 31, crc: 0x20d8a357, mix: 0xdbc7ffc7 },
+    MixCase{ rest: 32, crc: 0x6b944d82, mix: 0x7100df08 },
+    MixCase{ rest: 33, crc: 0xc7a7be4b, mix: 0x36120b06 },
+    MixCase{ rest: 40, crc: 0xc08ad813, mix: 0xc843caa3 },
+    MixCase{ rest: 63, crc: 0xd99b2171, mix: 0xa13f4ba6 },
+    MixCase{ rest: 64, crc: 0x8e41cf2c, mix: 0x42ceab12 },
+    MixCase{ rest: 65, crc: 0xa8b7f22a, mix: 0x32534fd3 },
+    MixCase{ rest: 100, crc: 0x7f83610e, mix: 0xfa02036b },
+    MixCase{ rest: 423, crc: 0x2d569a1c, mix: 0x8cb67ec0 },
+    MixCase{ rest: 4096, crc: 0xe2481b52, mix: 0x965cf8ff },
+    MixCase{ rest: 1048575, crc: 0xbeef328c, mix: 0xb868e18d },
+]
+
+test "mix32 and check64 vectors, every tail shape" {
+    for c in MIXES {
+        let m: List<u8> = pattern(32 + c.rest, 5)
+        let head: []u8 = m[..<32]
+        let rest: []u8 = m[32..]
+        testing::expect(mix32(head, rest) == c.mix)
+        testing::expect(check64(head, rest) == ((u64(c.mix) << 32) | u64(c.crc)))
+    }
+}
+
+// A record's `check`: key = pattern(32, 9), value = pattern(len, 200).
+struct RecordCase {
+    len: usize,
+    check: u64,
+}
+
+const RECORDS: [_]RecordCase = [
+    RecordCase{ len: 0, check: 0x3cd9c56eafe32a96 },
+    RecordCase{ len: 1, check: 0x3db3de9faf8fd58f },
+    RecordCase{ len: 13, check: 0x864e782062237d2c },
+    RecordCase{ len: 423, check: 0xd0c4638c7a71c53f },
+    RecordCase{ len: 4096, check: 0xa3025c83d6d7dc65 },
+]
+
+test "record check vectors" {
+    let key: List<u8> = pattern(32, 9)
+    for c in RECORDS {
+        testing::expect(check64(key, pattern(c.len, 200)) == c.check)
+    }
+}
+
+// §8: a flipped bit anywhere changes both halves; in particular two flips of bit 63 of one word don't cancel.
+test "mix32 and crc32c both see every single-bit flip" {
+    var m: List<u8> = pattern(32 + 100, 11)
+    let base: u64 = check64(m[..<32], m[32..])
+    for i in 0..<m.len() {
+        for bit in 0..<8 {
+            m[i] ^= u8(1) << u8(bit)
+            let got: u64 = check64(m[..<32], m[32..])
+            testing::expect(u32.wrap(got) != u32.wrap(base))
+            testing::expect((got >> 32) != (base >> 32))
+            m[i] ^= u8(1) << u8(bit)
+        }
+    }
+}
+
+test "mix32 counts length: trailing zero bytes change it" {
+    let m: List<u8> = pattern(32 + 16, 2)
+    var longer: List<u8> = m.clone()
+    longer->push(0)
+    testing::expect(mix32(m[..<32], m[32..]) != mix32(longer[..<32], longer[32..]))
+}
