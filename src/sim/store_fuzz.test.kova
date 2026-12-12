@@ -95,6 +95,39 @@ test "fuzz: arbitrary store files lose hits but a new put still works" (sim: tes
     }
 }
 
+test "a wipe replaces empty directories at store names" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try prime(false, io)
+    for name in [_]String(["manifest", "manifest.tmp", "index.1", "seg.1"]) {
+        try fs::remove("${DIR}/${name}", io)
+        try fs::mkdir("${DIR}/${name}", io)
+    }
+    var writer: Plain = try plain(io)
+    var fresh = Batch{ .. }
+    fresh->add(1, 97)
+    try fresh.put(mut writer, io)
+    (own writer).close(io)
+    var reader: Plain = try plain(io)
+    testing::expect(fresh.get(mut reader, 0, io) == 1)
+    (own reader).close(io)
+}
+
+test "a wipe never descends into a directory at manifest" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Plain = try plain(io)
+    try fs::mkdir("${DIR}/manifest", io)
+    let child: String = "${DIR}/manifest/notes"
+    try write_file(child, "keep", io)
+    var b = Batch{ .. }
+    b->add(1, 97)
+    testing::expect(b.put(mut s, io).error == core::PutError.Io{ cause: std::IoError.NotEmpty })
+    testing::expect(try read_from(child, 0, io) == "keep".bytes())
+    try fs::remove(child, io)
+    try b.put(mut s, io)
+    testing::expect(b.get(mut s, 0, io) == 1)
+    (own s).close(io)
+}
+
 test "a promotion cannot give corrupt bytes a fresh checksum" (sim: testing::World) {
     let io: std::Io = sim.io()
     try prime(true, io)

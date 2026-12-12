@@ -1140,10 +1140,15 @@ fn (s: mut Store<D>)->rebuild(m: Manifest, from_segments: bool, io: std::Io) !st
         s->close_index(io)
         s.m = m
     }
-    let most: u64 = index_bytes(max_log2_slots(m.budget)) / SLOT_LEN
-    var b = Rebuild{ limit: most, .. }
+    let cap: u32 = max_log2_slots(m.budget)
+    var b = Rebuild{ limit: index_bytes(cap) / SLOT_LEN, .. }
     try s->collect(mut b, from_segments, io)
-    let log2: u32 = log2_slots_for(b.entries, m.budget)
+    // Leave room for the next cold batch. Ignore a one-step shrink unless the budget
+    // requires it: the extra segments it admits can trigger growth right back (§5).
+    var log2: u32 = math::max(initial_log2_slots(m.budget), log2_slots_for(b.entries, m.budget))
+    if log2 + 1 == m.log2_slots && m.log2_slots <= cap {
+        log2 = m.log2_slots
+    }
     b.table = List<u64>.filled(usize(index_bytes(log2) / 8), 0)
     b.entries = 0
     if !from_segments {
@@ -1305,6 +1310,9 @@ fn (s: mut Store<D>)->scan_segment(
 fn (s: mut Store<D>)->wipe(io: std::Io) !std::IoError {
     let old_epoch: u64 = s.m.epoch
     s->reset(io)
+    // `list` skips directories and `rename` can't replace one. Only a wipe may unlink the root;
+    // rolls and rebuilds must replace the old manifest atomically (§10.7).
+    try s.disk->remove(Name.Manifest, io)
     let names: List<Name> = try s.disk->list(io)
     for name in names {
         try s.disk->remove(name, io)

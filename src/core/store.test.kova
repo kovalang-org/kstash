@@ -526,6 +526,24 @@ test "rolls evict whole segments to keep the budget, index included (I8)" (sim: 
     s.disk.check_log()
 }
 
+test "even a rebuild at the floor temporarily needs both indexes (I8)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 8, io)
+    fill_index(mut s, u64.MAX, u64.MAX)
+    // Stop just before the switch: the new index and manifest.tmp are both on disk.
+    s.disk->fail(Call.Rename, 0, std::IoError.Device, false)
+    testing::expect(put_one(mut s, 1, 8, io).error == PutError.Io{ cause: std::IoError.Device })
+    testing::expect(manifest_of(s).index_id == 1)
+    testing::expect(s.disk.exists(Name.Index{ id: 1 }))
+    let next: ?List<u8> = s.disk.bytes(Name.Index{ id: 2 })
+    let tmp: ?List<u8> = s.disk.bytes(Name.ManifestTmp)
+    let size: u64 = index_bytes(initial_log2_slots(SMALL_BUDGET))
+    testing::expect(next != null && u64(next.len()) == size)
+    testing::expect(tmp != null && tmp.len() == MANIFEST_LEN)
+    testing::expect(size <= SMALL_BUDGET / 8 + 2048)
+}
+
 test "records are written before the slots that point at them (I7)" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
@@ -707,6 +725,71 @@ test "a rebuild from the segments keeps the newest records, at most what the lar
     // Every record in the segments was collected or counted as dropped; the newest were collected.
     testing::expect(s.stats().dropped - before.dropped >= next + 1 - most)
     testing::expect(hits(mut s, next - 1000, next + 1, 8, io) == 1001)
+}
+
+test "a small put after a garbage index leaves room for the next batch" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    try put_one(mut s, 0, 8, io)
+    let first: u32 = manifest_of(s).log2_slots
+    fill_index(mut s, u64.MAX, u64.MAX)
+    try put_one(mut s, 1, 8, io)
+    testing::expect(s.stats().rebuilds == 1)
+    let rebuilt: u32 = manifest_of(s).log2_slots
+    try put_range(mut s, 2, 5002, 8, io)
+    testing::expect(s.stats().dropped == 0)
+    testing::expect(hits(mut s, 1, 5002, 8, io) == 5001)
+    testing::expect(rebuilt == first)
+}
+
+test "segment rebuilds at 8 MiB can shrink, but not below creation size" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    // 4,096 records per segment. Force a scan on each repair: 8,192 then 13,192
+    // records straddle the 0.5 to 1 MiB size step (not counting the tail).
+    try put_range(mut s, 0, 8192, 16, io)
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_range(mut s, 8192, 13192, 16, io)
+    testing::expect(manifest_of(s).log2_slots == 15)
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_one(mut s, 13192, 16, io)
+    testing::expect(manifest_of(s).log2_slots == 16)
+    // Lose one sealed segment: a half-size target keeps the index. Lose the other two:
+    // a quarter-size target shrinks it to the floor.
+    s.disk->drop_file(Name.Segment{ gen: 1 })
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_one(mut s, 13193, 16, io)
+    testing::expect(manifest_of(s).log2_slots == 16)
+    s.disk->drop_file(Name.Segment{ gen: 2 })
+    s.disk->drop_file(Name.Segment{ gen: 3 })
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_one(mut s, 13194, 16, io)
+    testing::expect(manifest_of(s).log2_slots == 14)
+    testing::expect(hits(mut s, 12288, 13195, 16, io) == 13195 - 12288)
+}
+
+test "steady eviction does not flip index sizes at each rebuild" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    // 128 records per segment, one segment per publish. With 4,096 slots, 13 sealed
+    // segments fit (1,664 live entries); with 8,192, only 12 (1,536). Sizing at 2.5×
+    // alone would grow on every rebuild of the smaller table and shrink on every other.
+    var next: u64 = 0
+    for next < 50000 && s.stats().rebuilds < 4 {
+        try put_range(mut s, next, next + 128, 464, io)
+        next += 128
+        if s.stats().rebuilds >= 2 {
+            testing::expect(manifest_of(s).log2_slots == 13)
+        }
+    }
+    testing::expect(s.stats().rebuilds == 4)
+    testing::expect(used_slots(s) == 1536)
+    // Replace those segments with eight records apiece, then force a repair.
+    try put_range(mut s, next, next + 96, 8144, io)
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_one(mut s, next + 96, 8144, io)
+    testing::expect(manifest_of(s).log2_slots == 11)
+    testing::expect(hits(mut s, next, next + 97, 8144, io) == 97)
 }
 
 test "a missing or wrong-size index is rebuilt from the segments" (sim: testing::World) {
@@ -1208,13 +1291,10 @@ test "a roll keeps the window under 2^14 gens" (sim: testing::World) {
 
 test "an index above the cap for the budget is rebuilt smaller" (sim: testing::World) {
     let io: std::Io = sim.io()
-    var big: u64 = SMALL_BUDGET
-    for initial_log2_slots(big) <= max_log2_slots(SMALL_BUDGET) {
-        big *= 2
-    }
-    var s: Store<MemDisk> = open_store(big, io)
-    try put_one(mut s, 0, 10, io)
-    testing::expect(manifest_of(s).log2_slots > max_log2_slots(SMALL_BUDGET))
+    // The new cap must win even if the target is just one size step smaller.
+    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    try put_range(mut s, 0, 2000, 80, io)
+    testing::expect(manifest_of(s).log2_slots == max_log2_slots(SMALL_BUDGET) + 1)
     let disk: MemDisk = mem::replace(mut s.disk, MemDisk.new())
     let opened: Store<MemDisk>!OpenError = Store<MemDisk>.open(
         own disk,
@@ -1225,17 +1305,12 @@ test "an index above the cap for the budget is rebuilt smaller" (sim: testing::W
         panic("open failed")
     }
     var t: Store<MemDisk> = own opened
-    var next: u64 = 1
-    for t.stats().rolls == 0 {
-        try put_range(mut t, next, next + 20, 1000, io)
-        next += 20
-    }
+    try put_range(mut t, 2000, 2048, 80, io)  // complete one 256 KiB segment to roll
     let m: Manifest = manifest_of(t)
     testing::expect(m.budget == SMALL_BUDGET)
-    testing::expect(m.log2_slots <= max_log2_slots(SMALL_BUDGET))
+    testing::expect(m.log2_slots == max_log2_slots(SMALL_BUDGET))
     testing::expect(t.stats().rebuilds == 1)
-    testing::expect(hit(mut t, 0, 10, io))
-    testing::expect(hits(mut t, 1, next, 1000, io) == next - 1)
+    testing::expect(hits(mut t, 0, 2048, 80, io) == 2048)
 }
 
 test "with sync_seal, a segment is synced before the next is created" (sim: testing::World) {

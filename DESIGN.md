@@ -13,7 +13,8 @@ numbers marked *prototype* come from a Zig implementation of this design, measur
 - **get**: the exact bytes put for the key, or a miss. Never other bytes, whatever happened to the files.
 - **put**: best effort. A put may be lost (crash, power loss, lock timeout, full disk, probe bound); a later get
   misses.
-- **Budget** `B` bounds the disk: segments + index + manifest ≤ `B` + one record (I8).
+- **Budget** `B` bounds the disk: live segments + index + manifest ≤ `B` + one record after a roll; index
+  growth, rebuilds and budget cuts can temporarily exceed this bound (I8).
 - No deletes, overwrites, ordering, ranges or transactions; no daemon; any number of processes and handles.
 - **Limit of the contract**: reads go through `mmap`, so a mapped page that can't be read (a media error) or a
   store file truncated by something other than kstash raises `SIGBUS` in the host. kstash never shrinks a file
@@ -121,11 +122,16 @@ unrelated record; that record fails `len`, key or `check` (I1), so it reads as a
 - **Insert**: the first slot in the probe that is empty or dead and not taken by this batch. None within 128 →
   the insert is dropped (`dropped`). Slots are never emptied (only a rebuild clears them), so a reader stopping at
   an empty slot misses no live entry.
-- **Size**: `nslots` = the power of two ≥ 2.5 × live entries (at creation: ⌈2 × `B` / 1 KiB⌉), clamped to
-  [`2¹⁰`, `cap`], `cap` = the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. Why small at
-  creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it 37% slower
-  (*prototype*); it grows by rebuild. Why capped: the index counts in the budget (I8) and a rebuild holds the whole
-  new table in memory: `16 × (nslots + 128)` bytes, at most `min(B / 8, 256 MiB) + 2 KiB` including the tail.
+- **Size**: at creation, `nslots` = the smallest power of two ≥ ⌈2 × `B` / 1 KiB⌉, clamped to [`2¹⁰`, `cap`].
+  `cap` is the largest power of two with `16 × nslots ≤ min(B / 8, 256 MiB)`. A rebuild targets 2.5 × live
+  entries rounded up to a power of two and clamped to [creation size, `cap`] for the manifest's `B`: a repair
+  with few survivors must still leave room for the next cold batch. Grow to the target immediately; shrink to it
+  only if it is at most ¼ of the current slot count or the current index exceeds `cap`. Otherwise keep the
+  current size: halving the index can admit just enough extra segments to double it again at the next rebuild.
+  Why small at creation: on btrfs a cold publish costs ~2–3 µs per dirtied index page; a 16 MiB index made it
+  37% slower (*prototype*). Why capped: a rebuild holds the whole new table in memory: `16 × (nslots + 128)`
+  bytes, at most `min(B / 8, 256 MiB) + 2 KiB` including the tail. It also needs that much extra disk until
+  the manifest switch is durable and the old index can be removed (I8, I9).
   Past the cap, small values get dropped inserts (misses), never more disk or memory. Sizes at the cap (200 B
   values, `B` = 2 GiB) → 2²⁴ slots, ~6.7M live entries.
 - **Rebuild due** when, at the end of a publish, sampled occupancy > 0.75 (non-empty, live or dead, share of 8
@@ -247,9 +253,13 @@ on garbage.
 - **I6 One view per hold.** Every change in a lock hold is computed from the manifest read (or written) in that
   hold. The sweep's safety rests on it: no other process creates or names files meanwhile.
 - **I7 Records before slots.** Within a publish, a record's bytes are written before any slot pointing at them.
-- **I8 Budget.** After a roll: live segments + index + manifest ≤ `B` + one record. Between rolls, a rebuild that
-  grows the index may add its growth (≤ `B` / 16) until the next roll. Not counted: files a long-lived handle
-  still maps after they left its view (until its next refresh, §12).
+- **I8 Budget.** After a roll: live segments + index + manifest ≤ `B` + one record. Between rolls, add any net
+  growth of the index since the roll (at most `16 × max(0, cap − nslots at roll)` bytes). A budget cut can
+  leave an index larger than the new budget until the mandatory rebuild (§5).
+  During a rebuild the old index stays until the switch is durable (I9): on top of the pre-rebuild total allow
+  one new index (≤ `min(B / 8, 256 MiB) + 2 KiB`, §5) and 64 bytes for `manifest.tmp`, even when rebuilding at
+  the same size. Not counted: orphans awaiting a sweep (I11) and unlinked files still mapped by a handle (until
+  its next refresh, §12).
 - **I9 Window before unlink.** A segment is unlinked only after a manifest with `oldest` past it is durable (the
   directory synced); an index only after one naming its successor is.
 - **I10 Every manifest written is valid** (§3), and names only files whose contents and directory entries are
@@ -355,17 +365,22 @@ bytes or unverifiable slots (misses).
 
 ### 10.6 Create and wipe
 
-No manifest found, or one whose content is invalid (garbage, another format version inside `v1/`: damage), and the
-lock held: remove every kstash name of §2 except `write.lock` (nothing else: a wrong path loses no user file), then
-create `index.1` as in 10.5 and a manifest with a fresh `epoch` (random from `io`: seeded in simulation),
-`oldest = active = 1`. It is a cache: starting empty is always correct.
+Under the writer lock, if the manifest is missing or invalid (garbage, another format version inside `v1/`),
+not a regular file, or has no valid successor (§10.4–10.5): remove `manifest` explicitly, then all kstash files
+returned by `list` (§15; never `write.lock`). Create `index.1` as in 10.5 and a manifest with a fresh `epoch`
+(random from `io`: seeded in simulation), `oldest = active = 1`. It is a cache: starting empty is always correct.
+
+Why remove `manifest` by name: `list` skips non-regular files and a rename cannot replace a directory. For an
+index, segment or `manifest.tmp`, `create` already removes any leftover at the name it needs. These removals
+clear links, FIFOs and empty directories but never descend into a directory: a non-empty one fails the put.
 
 ### 10.7 Manifest write
 
 Remove `manifest.tmp`; create it; write 64 bytes; sync it; sync the directory (makes the files the manifest names,
 created since the last sync, durable: I10); rename to `manifest`; sync the directory (makes the switch durable
-before anything is unlinked: I9). Readers see the old or the new manifest, never a mix (rename is atomic). A
-manifest that isn't valid (§3) is never written: the write fails instead (I10).
+before anything is unlinked: I9). Unlike a wipe, rolls and rebuilds never unlink `manifest` first: readers see
+the old or the new manifest, never a gap or a mix (rename is atomic). A manifest that isn't valid (§3) is never
+written: the write fails instead (I10).
 
 ## 11. Crash and race safety
 
