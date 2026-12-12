@@ -11,6 +11,15 @@
 // never waits for a writer (a FIFO); a link at `path` fails with ELOOP instead of being followed.
 static inline int kstash_open_ro(const char *path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+#ifdef __APPLE__
+    // Darwin rejects a Unix socket with EOPNOTSUPP. Report it as missing like any other
+    // non-regular file, but don't mistake an unsupported operation on a store file for a miss.
+    if (fd < 0 && errno == EOPNOTSUPP) {
+        struct stat st;
+        if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) return -ENOENT;
+        return -EOPNOTSUPP;
+    }
+#endif
     return fd < 0 ? -errno : fd;
 }
 

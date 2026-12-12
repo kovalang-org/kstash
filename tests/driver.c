@@ -14,7 +14,7 @@ const char *points(void);
 enum { BATCH = 256, MAX_LEN = 1023 };
 static uint8_t keys[BATCH * 32], values[BATCH * MAX_LEN], out[KSTASH_MAX_VALUE];
 static uint32_t lens[BATCH];
-static uint64_t gets, hits, payload, opens, busy;
+static uint64_t lookups, hits, payload, opens, busy;
 
 static void fail(const char *op, int64_t status) {
     fprintf(stderr, "%s: %" PRId64 "\n", op, status);
@@ -83,7 +83,7 @@ static void check(Kstash *s, unsigned first, unsigned n) {
             used += expected;
             ++hits;
         }
-        gets += done;
+        lookups += done;
         start += done;
     }
 }
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
            ",\"payload\":%" PRIu64 ",\"busy\":%" PRIu64 ",\"written\":%" PRIu64 ",\"dropped\":%" PRIu64
            ",\"rolls\":%" PRIu64 ",\"evicted\":%" PRIu64 ",\"rebuilds\":%" PRIu64
            ",\"wipes\":%" PRIu64 ",\"locked_ns\":%" PRIu64 ",\"points\":\"%s\"}\n",
-           gets, hits, opens, payload, busy, st.written, st.dropped, st.rolls, st.evicted,
+           lookups, hits, opens, payload, busy, st.written, st.dropped, st.rolls, st.evicted,
            st.rebuilds, st.wipes, st.locked_ns, points());
     return 0;
 }

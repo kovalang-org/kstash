@@ -8,12 +8,12 @@ checks every hit against value(key) and exits 2 on a wrong read. A process kille
 send (SIGBUS, SIGSEGV, SIGABRT, SIGALRM: a hang) is a crash. Puts may be dropped (a busy lock, the probe bound);
 reads may miss; every hit is the value put. Exits non-zero unless every suite has 0 wrong reads,
 0 crashes and 0 unexpected failures. Host limits: nice 10, at most 12 store processes at once, stores under
-/var/tmp deleted at exit.
+$TMPDIR (default /var/tmp) deleted at exit.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
-import json, os, random, shutil, signal, struct, subprocess, sys, tempfile, threading, time
+import json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.environ.get('KSTASH_OUT', os.path.join(ROOT, 'kova-out/release'))
@@ -91,14 +91,12 @@ class Proc:
             self.killed = True
             self.p.kill()
 
-    def stop(self):  # a reader stops at its next batch once stdin closes
-        self.p.stdin.close()
-        return self.wait()
-
     def wait(self, allow_error=False):
         """'ok', 'killed', 'error' (allowed), or 'bad'; the JSON stats in self.stats."""
         t, self.stats = self.t, {}
         try:
+            # communicate closes stdin (a reader stops at its next batch). Closing it first
+            # makes Python 3.9's communicate try to flush a closed pipe.
             out, err = self.p.communicate(timeout=15)
         except subprocess.TimeoutExpired:
             self.p.kill()
@@ -274,7 +272,7 @@ def crash(t, tmp):
                 timed += p.wait() == 'killed'
     t.require(timed, 'no random-time kills landed')
     for r in readers:
-        r.stop()
+        r.wait()
     run(t, shared, mib, 'scan', 3 << 20, 200 * n)
     recovers(t, shared, mib, 5 << 20, 'random kills')
 
@@ -356,6 +354,16 @@ def corrupt(t, tmp):
             shutil.copyfile(f'{os.path.dirname(p)}/manifest', aside)
         os.symlink(aside, p)
 
+    def unix_socket(p, _):
+        # Bind a basename: a path including TMPDIR can exceed sockaddr_un.sun_path.
+        cwd = os.getcwd()
+        try:
+            os.chdir(os.path.dirname(p))
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(os.path.basename(p))
+        finally:
+            os.chdir(cwd)
+
     def nonempty(p, _):
         os.mkdir(p)
         open(f'{p}/x', 'w').close()
@@ -365,7 +373,7 @@ def corrupt(t, tmp):
              'next': lambda m: f'seg.{m["active"] + 1}', 'nextindex': lambda m: f'index.{m["index_id"] + 1}',
              'tmp': lambda m: 'manifest.tmp'}
     kinds = {'fifo': lambda p, _: os.mkfifo(p), 'dir': lambda p, _: os.mkdir(p),
-             'link': link,
+             'link': link, 'socket': unix_socket,
              'dangling': lambda p, _: os.symlink('../missing', p),
              'loop': lambda p, _: os.symlink(os.path.basename(p), p)}
     modes = {
@@ -434,7 +442,7 @@ def corrupt(t, tmp):
             run(t, d, mib, 'scan', 0, n, allow_error=allow)
             if live:
                 time.sleep(0.1)
-                live.stop()
+                live.wait()
             run(t, d, mib, 'scan', 0, n, allow_error=allow)
             ok = recovers(t, d, mib, 1 << 20, f'damage {mode}', allow_error=allow)
             run(t, d, mib, 'scan', 0, n, allow_error=allow)
@@ -484,7 +492,7 @@ def race(t, tmp, secs=20):
                         overlap = max(overlap, sum(p.poll() is None for p in t.children))
                 time.sleep(0.01)
         for i, r in enumerate(readers):
-            if r.stop() == 'ok':
+            if r.wait() == 'ok':
                 t.require(r.stats['gets'] and (r.stats['opens'] == 1) == (i < 4), f'inactive reader: {r.desc}')
         t.require(overlap == 12 and stats['evicted'] and stats['rebuilds'], 'race lacked overlap or eviction/rebuild')
         t.note(f'B = {mib} MiB: K = {overlap}, written {stats["payload"] / (mib * MiB):.0f} × B, {stats["rolls"]} rolls, '
@@ -578,9 +586,15 @@ SUITES = {'crash': crash, 'corrupt': corrupt, 'race': race, 'fill': fill}
 
 
 def build_driver(path):
-    subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', f'-I{OUT}', f'{ROOT}/tests/driver.c',
-                    f'{ROOT}/tests/kill.c', f'{OUT}/libkstash.a', '-lm', '-pthread',
-                    f'-Wl,--wrap={WRAPPED.replace(",", ",--wrap=")}', '-o', path], check=True)
+    cc = ['cc', '-O2', '-Wall', '-Wextra', '-Werror']
+    kill = f'{ROOT}/tests/kill.c'
+    if sys.platform == 'darwin':
+        hooks = [f'{path}.dylib']
+        subprocess.run([*cc, '-dynamiclib', kill, '-o', *hooks], check=True)
+    else:
+        hooks = [kill, f'-Wl,--wrap={WRAPPED.replace(",", ",--wrap=")}']
+    subprocess.run([*cc, f'-I{OUT}', f'{ROOT}/tests/driver.c', *hooks, f'{OUT}/libkstash.a',
+                    '-lm', '-pthread', '-o', path], check=True)
 
 
 def main():
@@ -591,7 +605,7 @@ def main():
     os.nice(10)
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGINT, interrupt)
-    tmp = tempfile.mkdtemp(prefix='kstash-real-os.', dir='/var/tmp')
+    tmp = tempfile.mkdtemp(prefix='kstash-real-os.', dir=os.environ.get('TMPDIR') or '/var/tmp')
     bad = False
     try:
         DRV = f'{tmp}/driver'

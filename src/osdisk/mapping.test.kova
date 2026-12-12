@@ -39,7 +39,9 @@ test "reads below the EOF and the reservation, false past either" (io: std::Io) 
     let dir: String = try fs::mkdtemp(io)
     let path = "${dir}/seg.1"
     try fill(path, 0, 10000, io)
-    var m: ?Mapping = try Mapping.open(path, 16384)
+    // The last 48 bytes start a new page on both 4 and 16 KiB systems (§7).
+    let limit: u64 = 16384 + 48
+    var m: ?Mapping = try Mapping.open(path, limit)
     if m == null {
         panic("not found")
     }
@@ -48,13 +50,14 @@ test "reads below the EOF and the reservation, false past either" (io: std::Io) 
     testing::expect(!m->reads(9901, 100))
     // An empty read within the reservation is true past the EOF too, as through `FsDisk`.
     testing::expect(m->reads(10000, 0))
-    testing::expect(m->reads(16384, 0))
+    testing::expect(m->reads(limit, 0))
     // Appended by another handle: the next read past the EOF refreshes it.
     try fill(path, 10000, 20000, io)
     testing::expect(m->reads_right(9901, 100))
-    testing::expect(m->reads_right(16000, 384))
-    testing::expect(!m->reads(16000, 385))
-    testing::expect(!m->reads(16385, 0))
+    testing::expect(m->reads_right(16383, 49))
+    // Even when mapped and below EOF, the page's unused tail is out of bounds.
+    testing::expect(!m->reads(16383, 50))
+    testing::expect(!m->reads(limit + 1, 0))
     testing::expect(!m->reads(u64.MAX, 1))
     testing::expect(!m->reads(u64.MAX - 2, 4))
     try fs::remove_tree(dir, io)

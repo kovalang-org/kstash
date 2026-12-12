@@ -28,40 +28,81 @@ static void after(char op) {
     }
 }
 
+// GNU ld redirects references with --wrap. On macOS this file is a separate dylib:
+// dyld redirects calls from the executable (including libkstash.a), not from here.
+#ifdef __APPLE__
+#define REAL(name) name
+#define INTERPOSE(name)                                                     \
+    __attribute__((used, section("__DATA,__interpose")))                     \
+    static const struct { const void *replacement, *original; } hook_##name = \
+        { __wrap_##name, name };
+#else
+#define REAL(name) __real_##name
+#define INTERPOSE(name)
 int __real_open(const char *, int, ...);
 int __real_openat(int, const char *, int, ...);
+#endif
+
+// Darwin's mode_t is unsigned short, promoted to int in a variadic call.
+typedef __typeof__(+(mode_t)0) mode_arg;
 
 int __wrap_open(const char *path, int flags, ...) {
-    if (!(flags & O_CREAT)) return __real_open(path, flags);
+    if (!(flags & O_CREAT)) return REAL(open)(path, flags);
     va_list args;
     va_start(args, flags);
-    int fd = __real_open(path, flags, va_arg(args, mode_t));
+    int fd = REAL(open)(path, flags, va_arg(args, mode_arg));
     va_end(args);
     if (fd >= 0) after(flags & O_EXCL ? 'C' : 'L');
     return fd;
 }
 
 int __wrap_openat(int dir, const char *path, int flags, ...) {
-    if (!(flags & O_CREAT)) return __real_openat(dir, path, flags);
+    if (!(flags & O_CREAT)) return REAL(openat)(dir, path, flags);
     va_list args;
     va_start(args, flags);
-    int fd = __real_openat(dir, path, flags, va_arg(args, mode_t));
+    int fd = REAL(openat)(dir, path, flags, va_arg(args, mode_arg));
     va_end(args);
     if (fd >= 0) after(flags & O_EXCL ? 'C' : 'L');
     return fd;
 }
 
+INTERPOSE(open)
+INTERPOSE(openat)
+
 #define WRAP(type, name, params, args, op)         \
-    type __real_##name params;                     \
+    type REAL(name) params;                        \
     type __wrap_##name params {                    \
-        type result = __real_##name args;          \
+        type result = REAL(name) args;             \
         if (result >= 0) after(op);                \
         return result;                             \
-    }
+    }                                              \
+    INTERPOSE(name)
 
 WRAP(ssize_t, pwrite, (int f, const void *p, size_t n, off_t off), (f, p, n, off), 'W')
 WRAP(int, ftruncate, (int f, off_t n), (f, n), 'G')
+#ifdef __APPLE__
+// Count only full syncs on APFS. Forward the other fcntls used by the driver and
+// runtime with their actual argument types; fail on an unknown variadic signature.
+static int __wrap_fcntl(int fd, int cmd, ...) {
+    if (cmd == F_FULLFSYNC) {
+        int result = fcntl(fd, cmd);
+        if (result == 0) after('S');
+        return result;
+    }
+    if (cmd == F_GETFD || cmd == F_GETFL) return fcntl(fd, cmd);
+    va_list args;
+    va_start(args, cmd);
+    int result;
+    if (cmd == F_SETFD || cmd == F_SETFL) result = fcntl(fd, cmd, va_arg(args, int));
+    else if (cmd == F_GETPATH) result = fcntl(fd, cmd, va_arg(args, char *));
+    else abort();
+    va_end(args);
+    return result;
+}
+INTERPOSE(fcntl)
+#else
 WRAP(int, fsync, (int f), (f), 'S')
+#endif
 WRAP(int, rename, (const char *a, const char *b), (a, b), 'R')
 WRAP(int, unlink, (const char *path), (path), 'U')
 WRAP(int, mkdir, (const char *path, mode_t mode), (path, mode), 'M')

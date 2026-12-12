@@ -202,6 +202,10 @@ the reservation of the `S` it knew when it opened it; records past that (the act
 misses for that handle until it reopens the segment after it left the window. Reads are bounded by each file's EOF
 and the reservation, so neither change risks more than misses.
 
+Mappings start at offset zero. `mmap` and `munmap` take the same byte length, not necessarily page-aligned;
+rounding by the kernel (including to 16 KiB on Apple silicon) never extends the read limit. The 4 KiB index
+sampling units (§5) are independent of the OS page size.
+
 ## 8. Checksum
 
 `check` low 32 = CRC32C (Castagnoli) of `key ‖ value`; high 32 = `mix32(key ‖ value)`, a non-linear hash. A hit
@@ -467,7 +471,7 @@ After a durable switch and until a wipe, unsynced segment data and slot writes (
 Cost: 3 syncs per roll (+1 for the initial index on its first roll, +1 with `sync_seal`), 4 per rebuild,
 roughly one roll per `S` bytes written; none otherwise. Why not sync data: a lost entry is a miss, and syncing
 8 MiB per roll would cost ~10–50 ms inside the lock. `sync_seal` is for users who want a warm cache after
-power loss. On macOS the OS layer syncs with `F_FULLFSYNC`.
+power loss. On macOS/APFS both file and directory syncs use `F_FULLFSYNC` through `std::fs` (§17).
 
 ## 12. Concurrency within a process
 
@@ -563,8 +567,9 @@ void kstash_close(Kstash *s); /* s may be NULL */
 - No pointer into a mapping crosses the API (I12).
 - The ABI is versioned with the library; `KstashOptions` and `KstashStats` change only with a new major version.
 - Linking: `libkstash.a` is one prelinked object, all runtime symbols local. Link it with `-lm`, or link
-  `libkstash.so` (`bench/smoke.sh` checks both). On Linux the runtime needs glibc 2.34 or later. The Kova
-  compiler links a prebuilt `libkstash.a` per target, built by a pinned `kova`.
+  `libkstash.so` on Linux (`libkstash.dylib` on macOS; verification status in §17). `bench/smoke.sh` checks
+  both link modes. On Linux the runtime needs glibc 2.34 or later. The Kova compiler links a prebuilt
+  `libkstash.a` per target, built by a pinned `kova`.
 
 ## 15. Modules
 
@@ -678,12 +683,13 @@ hit with no shared state: right bytes or a miss.
      each. Also cut power after a wipe reuses the old names: the old root, no valid root and the new root all
      occur. After each power loss: the store opens, every hit is right, the next put works, I11 after its roll.
    - Gap: it runs over `FsDisk`, so a missing sync in `OsDisk` is caught only by the replay in 7.
-5. **Real OS** (`tests/real_os.py`, Linux): crash loop (random `kill -9` beside edit builds and verifying
-   readers; separately, replay identical puts and kill after each successful create, lock, mutation and sync,
-   checking the libc call prefix with `tests/kill.c` and linker `--wrap`, no library hook); corruption (the modes
-   of 2, FIFOs, links, directories); races (3 writers, 4 readers that never reopen, 4 that do, an edit-build loop;
-   `S` = 64 and 512 KiB for many gens and rebuilds); fill past 4.7 × `B` (compare publish cost before and after
-   `B`; check ≤ 1.1 × `B` at rest and in samples, reporting a rebuild's temporary second index separately).
+5. **Real OS** (`tests/real_os.py`; macOS coverage in §17): crash loop (random `kill -9` beside edit builds
+   and verifying readers; replay identical puts and kill after each successful create, lock, mutation and sync,
+   checking the libc call prefix with `tests/kill.c`: linker `--wrap` on Linux, a dyld interposing test dylib on
+   macOS, no library hook); corruption (the modes of 2, FIFOs, sockets, links, directories); races (3 writers,
+   4 readers that never reopen, 4 that do, an edit-build loop; `S` = 64 and 512 KiB for many gens and rebuilds);
+   fill past 4.7 × `B` (compare publish cost before and after `B`; check ≤ 1.1 × `B` at rest and in samples,
+   reporting a rebuild's temporary second index separately).
    0 wrong reads, no hangs or unexpected signals.
 6. **Bench and gate** (`bench/`): the build-cache workload (32-byte keys, values 200 B–16 KiB, median 423 B;
    K = 1, 4, 12 fresh processes; small and full store) against SQLite, LMDB, libmdbx on one host in one session.
@@ -703,10 +709,26 @@ hit with no shared state: right bytes or a miss.
 - Simulated kills (16.3): a killed child's `fs::Lock` must be free when `wait` returns, and its in-flight
   directory calls landed; the pinned Kova has the first.
 - C exports (14): the pinned Kova supports `io` in an `export fn` (C passes none; Kova code passes its own).
+  Build the C library and run tests natively. For `macos-arm64` this needs Kova on Apple silicon with Apple's
+  command-line tools. From Linux `check --target=macos-arm64` skips `osdisk` and the exports (no macOS headers).
 - `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
 - `fs::sync_dir`: the pinned Kova has it. Both disks call it, so a directory sync needs no `c.h`; in a simulated
   world it only checks the path (a change there is on the disk once made), and `PowerLossDisk` gives it its
   meaning in simulation.
+
+### macOS verification
+
+On Apple silicon (APFS, 16 KiB pages):
+
+- With the core at `7ab5d3f`, a temporary pure-Kova runner passed 150 core, `FsDisk` and simulation cases in
+  both development and release builds, excluding expected panics. A pure-Kova `FsDisk` driver passed all four
+  workloads in §16.5.
+- With the core at `f99dd7b`, a `Store<FsDisk>` trace confirmed no sync at creation and `F_FULLFSYNC` on the
+  files and directory specified in §11 at the first roll (with and without `sync_seal`) and index repair.
+- Separate C probes checked `c.h` mappings, non-regular files, `flock` and the crash harness's dyld hooks.
+
+Neither `OsDisk` nor the C ABI has been tested on macOS. Native `kova test` in both modes, the C library build,
+`bench/smoke.sh` and `tests/real_os.py` against that library remain unverified there.
 
 ## 18. Decisions not taken
 
