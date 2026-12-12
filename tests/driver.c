@@ -1,4 +1,4 @@
-// One store process for real_os.py. No shared oracle: for every hit, in every
+// One store process for the real-OS suites. No shared oracle: for every hit, in every
 // process, check both the length and every byte against value(key).
 #include "kstash.h"
 #include <inttypes.h>
@@ -136,8 +136,8 @@ int main(int argc, char **argv) {
     printf("{\"gets\":%" PRIu64 ",\"hits\":%" PRIu64 ",\"opens\":%" PRIu64
            ",\"payload\":%" PRIu64 ",\"busy\":%" PRIu64 ",\"written\":%" PRIu64 ",\"dropped\":%" PRIu64
            ",\"rolls\":%" PRIu64 ",\"evicted\":%" PRIu64 ",\"rebuilds\":%" PRIu64
-           ",\"locked_ns\":%" PRIu64 ",\"points\":\"%s\"}\n",
+           ",\"wipes\":%" PRIu64 ",\"locked_ns\":%" PRIu64 ",\"points\":\"%s\"}\n",
            gets, hits, opens, payload, busy, st.written, st.dropped, st.rolls, st.evicted,
-           st.rebuilds, st.locked_ns, points());
+           st.rebuilds, st.wipes, st.locked_ns, points());
     return 0;
 }

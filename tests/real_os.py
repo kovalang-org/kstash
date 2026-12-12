@@ -577,6 +577,12 @@ def fill(t, tmp):
 SUITES = {'crash': crash, 'corrupt': corrupt, 'race': race, 'fill': fill}
 
 
+def build_driver(path):
+    subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', f'-I{OUT}', f'{ROOT}/tests/driver.c',
+                    f'{ROOT}/tests/kill.c', f'{OUT}/libkstash.a', '-lm', '-pthread',
+                    f'-Wl,--wrap={WRAPPED.replace(",", ",--wrap=")}', '-o', path], check=True)
+
+
 def main():
     global DRV
     names = sys.argv[1:] or list(SUITES)
@@ -589,9 +595,7 @@ def main():
     bad = False
     try:
         DRV = f'{tmp}/driver'
-        subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', f'-I{OUT}', f'{ROOT}/tests/driver.c',
-                        f'{ROOT}/tests/kill.c', f'{OUT}/libkstash.a', '-lm', '-pthread',
-                        f'-Wl,--wrap={WRAPPED.replace(",", ",--wrap=")}', '-o', DRV], check=True)
+        build_driver(DRV)
         for name in names:
             t, start = Tally(), time.monotonic()
             try:

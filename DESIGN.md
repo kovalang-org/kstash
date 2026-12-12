@@ -557,6 +557,7 @@ src/sim/              test files only: PowerLossDisk, actor programs, the model-
 cmd/kstash.c          C tool: list version directories and their sizes, remove a retired version
 examples/             C example and Zig binding over kstash.h; test.sh checks both
 tests/                real-OS suites (§16.5): `real_os.py` runs them; `driver.c`, one store process over the C API
+tests/power_loss/     Linux dm-log-writes replay (§16.7), same driver
 bench/                build-cache benchmark harness with a kstash backend
 ```
 
@@ -665,9 +666,12 @@ hit with no shared state: right bytes or a miss.
    build, each K and each run; max reported. `wchar` counts bytes passed to write syscalls from open through
    close; after publish the bench rejects writable shared data mappings, whose writes it can't count. Zero wrong
    reads in every suite.
-7. **Power loss on a real disk**: Linux `dm-log-writes` under the crash suite's writers; replay every prefix of
-   the write log (or every flush/FUA point plus random ones); each image: opens, right bytes or misses, accepts
-   puts. Also checks `OsDisk`'s syncs.
+7. **Power loss on a real disk** (`tests/power_loss/run.py`): Linux `dm-log-writes` under the crash suite's
+   driver on ext4 (also xfs or btrfs). Exercise `OsDisk`'s actual syncs through creation, rolls, eviction, both
+   rebuild paths and a wipe. Replay every logged flush/FUA boundary, stage marks and seeded random write prefixes.
+   Mount a separate copy at each cut for filesystem recovery; scan all keys, allow any misses (even an empty
+   store), require fresh puts to work as in 5, scan again. The complete replay must match the original unmounted
+   device byte for byte. This tests block-write prefixes in log order, not every possible persistence order (§11).
 
 ## 17. What depends on Kova
 
