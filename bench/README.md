@@ -1,9 +1,6 @@
 # bench
 
-The Kova build-cache workload against kstash, SQLite, LMDB and libmdbx: the bench behind the gate in `DESIGN.md`
-§16.6. A compiler caches each function body's compiled output under a hash of its inputs; every build is a fresh
-process that looks up all its bodies, compiles the misses and publishes them, while other worktrees' builds do
-the same on the same store.
+The Kova build-cache workload against kstash, SQLite, LMDB and libmdbx: the bench behind the gate in `DESIGN.md` §16.6. A compiler caches each function body's compiled output under a hash of its inputs; every build is a fresh process that looks up all its bodies, compiles the misses and publishes them, while other worktrees' builds do the same on the same store.
 
 ## Run
 
@@ -15,38 +12,19 @@ bench/gate.py           # sqlite sqlite16k lmdb mdbx: ~11 min, prints the table 
 bench/gate.py kstash sqlite sqlite16k lmdb mdbx    # + the verdict (Win rule)
 ```
 
-Needs Linux (`/proc`, `du`, `findmnt`), `zig` 0.17, system `libsqlite3`, `git`, `curl`, `tar` with xz,
-`sha256sum`, `python3`; `strace` for the syscall row (required for a passing verdict).
-The kstash backend links `kova-out/release/libkstash.a` and translates its `kstash.h` (`tools/kova build
---release` first, then `build.sh`; `KSTASH_OUT=<dir>` points elsewhere); without them a stub stands in and the
-backend refuses to open. `gate.py --runs --reps --colds --edits --fillx --mib` shrink a run for a quick check.
+Needs Linux (`/proc`, `du`, `findmnt`), `zig` 0.17, system `libsqlite3`, `git`, `curl`, `tar` with xz, `sha256sum`, `python3`; `strace` for the syscall row (required for a passing verdict). The kstash backend links `kova-out/release/libkstash.a` and translates its `kstash.h` (`tools/kova build --release` first, then `build.sh`; `KSTASH_OUT=<dir>` points elsewhere); without them a stub stands in and the backend refuses to open. `gate.py --runs --reps --colds --edits --fillx --mib` shrink a run for a quick check.
 
-The host is shared: `gate.py` runs under `nice 10`, starts at most 12 store processes at once, keeps stores in
-`/var/tmp/kstash-bench.*` and deletes each after its step, and all of them on failure, Ctrl-C or `SIGTERM`. A
-build or fill process that fails or crashes is reported with its exit status or signal, counted in the
-"crashed or failed processes" row, and makes `gate.py` exit non-zero. A failed verdict also exits non-zero.
+The host is shared: `gate.py` runs under `nice 10`, starts at most 12 store processes at once, keeps stores in `/var/tmp/kstash-bench.*` and deletes each after its step, and all of them on failure, Ctrl-C or `SIGTERM`. A build or fill process that fails or crashes is reported with its exit status or signal, counted in the "crashed or failed processes" row, and makes `gate.py` exit non-zero. A failed verdict also exits non-zero.
 
-`bench/build/bench build|fill key=value…` runs one process by hand; the keys are `Opts` in `bench.zig`.
-`python3 bench/test_gate.py` tests the comparisons without running the gate. With `build/bench` present it
-also forces transient and persistent libmdbx open conflicts on a temporary store.
+`bench/build/bench build|fill key=value…` runs one process by hand; the keys are `Opts` in `bench.zig`. `python3 bench/test_gate.py` tests the comparisons without running the gate. With `build/bench` present it also forces transient and persistent libmdbx open conflicts on a temporary store.
 
 ## Workload
 
 - **Keys**: 32 bytes, Blake3 of the body's module's dependency state and the body's text.
-- **Values**: 1.3 × the code size of a body of a real Kova program + 100 B, clamped to 200 B–16 KiB: median 423 B,
-  mean 1,029 B, max 12 KiB (`code-sizes.txt`). A value is a pure function of its key, so every hit is checked:
-  exactly the bytes put, or it counts as a wrong read.
-- **A build**: 5,000 bodies in 250 modules. One process: open the store, look up all 5,000 keys, check the hits,
-  compute the misses (untimed), publish them in one batch, close. Values come back through a 1 MiB buffer, as
-  kstash's `get_many` hands them out: a backend answers keys until the next value doesn't fit, the caller
-  consumes the buffer (the check, untimed) and asks for the rest.
-- **Worktrees**: K = 1, 4, 12 at once on one store; each runs a cold build, then 20 edit builds (1–3 bodies
-  change each). About 10% of modules are private to a worktree (their dependency state differs). Each cold
-  build publishes 5,000 entries if it reads an empty store, about 500 if another worktree has published first.
-- **Stores** (budget 256 MiB): *small*: one cold build's 5,000 entries. *Full, scattered*: 4 fillers write 0.8
-  budget of entries with the build's 5,000 spread evenly among them, then all-hit builds. *Fill*: 4 fillers
-  write 4.7 budgets in batches of 500 (evicting from about the first budget on), then a cold build and all-hit
-  builds of its entries, published together.
+- **Values**: 1.3 × the code size of a body of a real Kova program + 100 B, clamped to 200 B–16 KiB: median 423 B, mean 1,029 B, max 12 KiB (`code-sizes.txt`). A value is a pure function of its key, so every hit is checked: exactly the bytes put, or it counts as a wrong read.
+- **A build**: 5,000 bodies in 250 modules. One process: open the store, look up all 5,000 keys, check the hits, compute the misses (untimed), publish them in one batch, close. Values come back through a 1 MiB buffer, as kstash's `get_many` hands them out: a backend answers keys until the next value doesn't fit, the caller consumes the buffer (the check, untimed) and asks for the rest.
+- **Worktrees**: K = 1, 4, 12 at once on one store; each runs a cold build, then 20 edit builds (1–3 bodies change each). About 10% of modules are private to a worktree (their dependency state differs). Each cold build publishes 5,000 entries if it reads an empty store, about 500 if another worktree has published first.
+- **Stores** (budget 256 MiB): *small*: one cold build's 5,000 entries. *Full, scattered*: 4 fillers write 0.8 budget of entries with the build's 5,000 spread evenly among them, then all-hit builds. *Fill*: 4 fillers write 4.7 budgets in batches of 500 (evicting from about the first budget on), then a cold build and all-hit builds of its entries, published together.
 
 ## Backends
 
@@ -58,132 +36,69 @@ also forces transient and persistent libmdbx open conflicts on a temporary store
 | `lmdb` | LMDB 0.9.36, tables `e`, `lru`, `meta` | `MDB_NOSYNC`, readahead on, map 64 GiB |
 | `mdbx` | libmdbx 0.14.4, same tables | `MDBX_SAFE_NOSYNC`, readahead on, close without sync; grows by 16 MiB, shrinks when 64 MiB are free |
 
-Neither SQLite nor LMDB/libmdbx bound their size or evict, so the bench adds what a user would: a byte counter
-(value + 40 B per entry), eviction of the least recently used down to 95% of the budget when a publish passes
-it, and a hit's last-used time rewritten when it is over an hour old. Each runs in the configuration that was
-fastest on this workload (`gate.py` `CONFIG`); none of them syncs per publish, as kstash doesn't.
+Neither SQLite nor LMDB/libmdbx bound their size or evict, so the bench adds what a user would: a byte counter (value + 40 B per entry), eviction of the least recently used down to 95% of the budget when a publish passes it, and a hit's last-used time rewritten when it is over an hour old. Each runs in the configuration that was fastest on this workload (`gate.py` `CONFIG`); none of them syncs per publish, as kstash doesn't.
 
-SQLite's WAL: by default the last connection to close checkpoints and deletes the WAL (3 `fdatasync`s, ~2.5 ms
-per build: with one build at a time, every build is the last out). Turning that off alone is worse: the next
-first opener rebuilds the WAL index from the WAL, forgets what was already checkpointed, and every commit's
-autocheckpoint copies the whole WAL again (measured: 8.8 ms and 6.4 MiB written per edit build). So the bench
-turns off the last-close checkpoint (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`), keeps autocheckpoint, and checks the
-WAL size after a write commit and at close. Over 1 MiB it tries `wal_checkpoint(TRUNCATE)` without the busy
-handler. It can copy pages and sync, but doesn't wait for readers or writers: a later commit or close retries.
-This is a threshold, not a hard bound. The process doing the work pays the time (publish or close) and writes,
-even for pages from earlier builds. Edit build, store total, K = 1: 7.5 → 4.5 ms; K = 12 unchanged. The counter
-row is created once, not inserted (ignored) at every open, which took the writer lock (open p95 at K = 12:
-3.0 → 0.4 ms).
+SQLite's WAL: by default the last connection to close checkpoints and deletes the WAL (3 `fdatasync`s, ~2.5 ms per build: with one build at a time, every build is the last out). Turning that off alone is worse: the next first opener rebuilds the WAL index from the WAL, forgets what was already checkpointed, and every commit's autocheckpoint copies the whole WAL again (measured: 8.8 ms and 6.4 MiB written per edit build). So the bench turns off the last-close checkpoint (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`), keeps autocheckpoint, and checks the WAL size after a write commit and at close. Over 1 MiB it tries `wal_checkpoint(TRUNCATE)` without the busy handler. It can copy pages and sync, but doesn't wait for readers or writers: a later commit or close retries. This is a threshold, not a hard bound. The process doing the work pays the time (publish or close) and writes, even for pages from earlier builds. Edit build, store total, K = 1: 7.5 → 4.5 ms; K = 12 unchanged. The counter row is created once, not inserted (ignored) at every open, which took the writer lock (open p95 at K = 12: 3.0 → 0.4 ms).
 
-libmdbx opens: `lck_seize` can acquire a shared lock on the lock file but exhaust its three nonblocking
-attempts to lock the process's byte in the data file. This can happen even on an existing store. Reproduced
-by holding a shared lock on byte 0 of `mdbx.lck` and an exclusive lock on `mdbx.dat`: a 50 ms hold gave
-`lock-against-without-lck`, `EAGAIN`, exit 2. On **only** `EAGAIN` from `mdbx_env_open`, the bench now
-discards the failed environment, sleeps 1 ms and starts over. An `EAGAIN` after one second fails the
-process; this bounds retries, not time inside a library call. No pre-open or process restart. For builds,
-all attempts and sleeps count toward open, not lookup; `wchar` includes even libmdbx's stderr writes.
-Fill times only batches, not open, for every backend. The same test took 56 ms to open with 5,000 correct
-hits; a 1.2 s hold still failed.
+libmdbx opens: `lck_seize` can acquire a shared lock on the lock file but exhaust its three nonblocking attempts to lock the process's byte in the data file. This can happen even on an existing store. Reproduced by holding a shared lock on byte 0 of `mdbx.lck` and an exclusive lock on `mdbx.dat`: a 50 ms hold gave `lock-against-without-lck`, `EAGAIN`, exit 2. On **only** `EAGAIN` from `mdbx_env_open`, the bench now discards the failed environment, sleeps 1 ms and starts over. An `EAGAIN` after one second fails the process; this bounds retries, not time inside a library call. No pre-open or process restart. For builds, all attempts and sleeps count toward open, not lookup; `wchar` includes even libmdbx's stderr writes. Fill times only batches, not open, for every backend. The same test took 56 ms to open with 5,000 correct hits; a 1.2 s hold still failed.
 
 Durability after power loss or OS crash:
 
-- `kstash`: no syncs at creation. Until the first roll or rebuild the entire store may be lost. Syncs the
-  initial index on the first roll if still in use, each replacement index at rebuild, the manifest and
-  directory at each roll or rebuild, and sealed segments only with `KSTASH_SYNC_SEAL` (`DESIGN.md` §11).
-  Lost entries read as misses.
-- `sqlite`, `sqlite16k`: `synchronous=NORMAL`: most commits don't sync. Checkpoints sync the WAL and database;
-  reusing the WAL can sync its header. Recent commits may be lost; the database stays consistent.
-- `lmdb`: `MDB_NOSYNC` without `MDB_WRITEMAP` never syncs: a system crash may lose recent commits or corrupt the
-  database. Weaker than kstash, so its write numbers are a conservative bar.
-- `mdbx`: `MDBX_SAFE_NOSYNC` can still sync under space pressure. A system crash rolls back to the last synced
-  commit. No explicit threshold: `MDBX_opt_sync_bytes` (`syncbytes=8388608`) didn't give one sync per 8 MiB
-  here. On reopening an unsynced store with no other openers, libmdbx reinitializes the lock file and counts the
-  whole used database as unsynced. At K = 1, edits 2–10 all synced the data file (edit publish 0.09 → 1.4 ms).
-  A 64 MiB-budget fill ended at 144 MiB with or without it.
+- `kstash`: no syncs at creation. Until the first roll or rebuild the entire store may be lost. Syncs the initial index on the first roll if still in use, each replacement index at rebuild, the manifest and directory at each roll or rebuild, and sealed segments only with `KSTASH_SYNC_SEAL` (`DESIGN.md` §11). Lost entries read as misses.
+- `sqlite`, `sqlite16k`: `synchronous=NORMAL`: most commits don't sync. Checkpoints sync the WAL and database; reusing the WAL can sync its header. Recent commits may be lost; the database stays consistent.
+- `lmdb`: `MDB_NOSYNC` without `MDB_WRITEMAP` never syncs: a system crash may lose recent commits or corrupt the database. Weaker than kstash, so its write numbers are a conservative bar.
+- `mdbx`: `MDBX_SAFE_NOSYNC` can still sync under space pressure. A system crash rolls back to the last synced commit. No explicit threshold: `MDBX_opt_sync_bytes` (`syncbytes=8388608`) didn't give one sync per 8 MiB here. On reopening an unsynced store with no other openers, libmdbx reinitializes the lock file and counts the whole used database as unsynced. At K = 1, edits 2–10 all synced the data file (edit publish 0.09 → 1.4 ms). A 64 MiB-budget fill ended at 144 MiB with or without it.
 
 ## Rows
 
-All times are per build process, warm page cache (no cold-cache row). Each cell is "run 1 · run 2": `gate.py`
-runs the whole matrix twice, the backends in reverse order the second time. Within a run: "median (min)" over 15
-all-hit builds, "median / p95" over all builds of the step.
+All times are per build process, warm page cache (no cold-cache row). Each cell is "run 1 · run 2": `gate.py` runs the whole matrix twice, the backends in reverse order the second time. Within a run: "median (min)" over 15 all-hit builds, "median / p95" over all builds of the step.
 
 - **lookups**: looking up the build's 5,000 keys and copying the values out, open excluded.
-- **open**: opening the store in a fresh process. SQLite's open includes `CREATE … IF NOT EXISTS` (which loads
-  the schema), the counter-row check and preparing its statements.
+- **open**: opening the store in a fresh process. SQLite's open includes `CREATE … IF NOT EXISTS` (which loads the schema), the counter-row check and preparing its statements.
 - **misses in all-hit builds**: should be 0; more means the store lost entries it had room for.
-- **cold publish**: publishing a worktree's first build's misses, lock waits included. K = 1: 5 fresh stores,
-  one cold build each.
+- **cold publish**: publishing a worktree's first build's misses, lock waits included. K = 1: 5 fresh stores, one cold build each.
 - **edit lookups / publish**: the 20 × K edit builds (K = 1: 100, over the 5 stores).
 - **edit build, store total**: open + lookups + publish + close of an edit build: what the store adds to it.
-- **written per edit build**: bytes passed to write syscalls (`wchar` of the process, before open to after close).
-  Median / mean / max, including the extra traced edit at K = 1. Writes through a writable shared mapping
-  wouldn't show, so each build fails if, after its publish, it holds
-  one of anything but a lock or shared-memory file (`-shm`, `.lck`, `lock.mdb`, `.lock`).
-- **lock waits**: waits for the writer lock and their total, over all builds of K = 12 (SQLite's busy handler
-  polls: count = sleeps; the others count waits > 50 µs, including kstash's rechecks while waiting).
-- **syscalls per edit build**: `strace -f -c` of one extra K = 1 edit (libc start and exit included); excluded
-  from timing samples.
+- **written per edit build**: bytes passed to write syscalls (`wchar` of the process, before open to after close). Median / mean / max, including the extra traced edit at K = 1. Writes through a writable shared mapping wouldn't show, so each build fails if, after its publish, it holds one of anything but a lock or shared-memory file (`-shm`, `.lck`, `lock.mdb`, `.lock`).
+- **lock waits**: waits for the writer lock and their total, over all builds of K = 12 (SQLite's busy handler polls: count = sleeps; the others count waits > 50 µs, including kstash's rechecks while waiting).
+- **syscalls per edit build**: `strace -f -c` of one extra K = 1 edit (libc start and exit included); excluded from timing samples.
 - **disk after the fill**: `du` of the store after writing 4.7 budgets (the budget is 256 MiB).
-- **publish per entry**: median of time / entries over each filler's 10,000-entry windows (last may be shorter)
-  ending within its first or last share of a budget. Each filler's last batch includes its close, so a retried
-  checkpoint counts. **Longest fill batch** is the maximum across all four fillers.
+- **publish per entry**: median of time / entries over each filler's 10,000-entry windows (last may be shorter) ending within its first or last share of a budget. Each filler's last batch includes its close, so a retried checkpoint counts. **Longest fill batch** is the maximum across all four fillers.
 - **wrong reads**: hits whose bytes differ from what was put, over every build. Must be 0.
 - **errors**: failed calls (lock timeouts included).
 - **crashed or failed processes**: non-zero exits, signals, incomplete fills and worker exceptions. Must be 0.
 
 ## Win rule
 
-`gate.py` prints the bench verdict when `kstash` is among the backends (`--candidate` names another). For the
-gate (`DESIGN.md` §16.6), use the defaults and run all backends in one session. In **each** run:
+`gate.py` prints the bench verdict when `kstash` is among the backends (`--candidate` names another). For the gate (`DESIGN.md` §16.6), use the defaults and run all backends in one session. In **each** run:
 
-- Lower is better. Beat both SQLite configurations strictly on all timing, written, syscall, disk and fill rows;
-  also beat LMDB on lookups, including edit lookups. Compare unrounded medians where shown, the single value
-  otherwise (including the longest fill batch). Min, p95 and lock waits are diagnostic; no speed bar for libmdbx.
-- Both apparent and allocated disk ≤ 1.1 × budget for kstash. Mean `wchar` ≤ 4,096 B per edit build for each K
-  in each run; max reported. This includes the values themselves: some edits exceed 4 KiB in payload alone.
-- No misses in all-hit builds, wrong reads, errors or failed processes. Missing comparisons fail, including a
-  missing run, required backend or syscall count. The separate correctness suites must also have zero wrong reads.
+- Lower is better. Beat both SQLite configurations strictly on all timing, written, syscall, disk and fill rows; also beat LMDB on lookups, including edit lookups. Compare unrounded medians where shown, the single value otherwise (including the longest fill batch). Min, p95 and lock waits are diagnostic; no speed bar for libmdbx.
+- Both apparent and allocated disk ≤ 1.1 × budget for kstash. Mean `wchar` ≤ 4,096 B per edit build for each K in each run; max reported. This includes the values themselves: some edits exceed 4 KiB in payload alone.
+- No misses in all-hit builds, wrong reads, errors or failed processes. Missing comparisons fail, including a missing run, required backend or syscall count. The separate correctness suites must also have zero wrong reads.
 
-Medians vary by 5–12× between sessions on a loaded host (the fill rows most); requiring at least two runs, in
-opposite orders, keeps one quiet or noisy stretch from deciding a win.
+Medians vary by 5–12× between sessions on a loaded host (the fill rows most); requiring at least two runs, in opposite orders, keeps one quiet or noisy stretch from deciding a win.
 
 ## Differences from the original build-cache harness
 
 This is a copy of the Kova build-cache workload's harness, cut down to the store comparison:
 
-- `build` runs a fresh process per build like the original's `open` mode, not its long-lived `run` mode.
-  Defaults here: 5,000 bodies, 250 modules, 256 MiB. SQLite's `walcap` is in KiB, not MiB.
-- Values come back through a 1 MiB caller buffer with `get_many`'s contract, not one reused value buffer or all
-  ~5 MB at once (packing everything timed memcpy: LMDB 4.0 vs 1.7 ms); one read transaction per build on
-  SQLite, LMDB and libmdbx.
-- Every hit is checked against the bytes put (`wrong`), untimed; the fill can scatter a build's entries
-  (`scatter=`).
-- LMDB runs without `MDB_WRITEMAP`: with it, LMDB writes through a writable shared mapping and the written-bytes
-  metric can't see those writes (the bench now fails such a build). Stock LMDB, without the original's
-  page-size patch.
+- `build` runs a fresh process per build like the original's `open` mode, not its long-lived `run` mode. Defaults here: 5,000 bodies, 250 modules, 256 MiB. SQLite's `walcap` is in KiB, not MiB.
+- Values come back through a 1 MiB caller buffer with `get_many`'s contract, not one reused value buffer or all ~5 MB at once (packing everything timed memcpy: LMDB 4.0 vs 1.7 ms); one read transaction per build on SQLite, LMDB and libmdbx.
+- Every hit is checked against the bytes put (`wrong`), untimed; the fill can scatter a build's entries (`scatter=`).
+- LMDB runs without `MDB_WRITEMAP`: with it, LMDB writes through a writable shared mapping and the written-bytes metric can't see those writes (the bench now fails such a build). Stock LMDB, without the original's page-size patch.
 - No cold-cache row: warm page cache only.
-- Dropped: the original's file-per-entry and pack-file backends, including those tied to the compiler's store,
-  its crash, verify, pin and hold modes (kstash's crash and race suites are in its tests), and its stat tools.
+- Dropped: the original's file-per-entry and pack-file backends, including those tied to the compiler's store, its crash, verify, pin and hold modes (kstash's crash and race suites are in its tests), and its stat tools.
 
 ## Results
 
-2026-12-13 02:15, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2,
-Kova e3cc604db (`--release`). `nice -n 10 bench/gate.py kstash sqlite sqlite16k lmdb mdbx`, defaults, 256 MiB,
-533 s. `uptime` before: 2.02 / 3.39 / 4.41. No concurrent soak, tests or compiler builds detected at start.
-A RAID check ran on separate disks. One-minute load after backends: 2.0–5.4. Cells: run 1 · run 2 (reverse
-backend order).
+2026-12-13 02:15, AMD Ryzen 5 8600G (6 cores, 12 threads), NVMe, `/var/tmp` on btrfs, Fedora 43, SQLite 3.50.2, Kova e3cc604db (`--release`). `nice -n 10 bench/gate.py kstash sqlite sqlite16k lmdb mdbx`, defaults, 256 MiB, 533 s. `uptime` before: 2.02 / 3.39 / 4.41. No concurrent soak, tests or compiler builds detected at start. A RAID check ran on separate disks. One-minute load after backends: 2.0–5.4. Cells: run 1 · run 2 (reverse backend order).
 
 **Strict gate: pass.** No failing cells in either run. No adjustment for compiler overhead.
 
-- **SQLite: pass.** kstash beat both page sizes on every judged row: lookups, open, cold publish, edit
-  lookups, publish and total, bytes written, syscalls, disk, fill throughput and longest batch.
-- **LMDB: pass.** Faster on small, scattered and together lookups and at every edit concurrency. The
-  narrowest lead was 138 µs (run 2, K = 1: 1,921.5 vs 2,059.5 µs).
-- **Space and writes: pass.** Apparent and allocated disk 246 MiB, below the 281.6 MiB limit. Mean bytes
-  written per edit 1,794 / 2,361 / 2,432 at K = 1 / 4 / 12 in each run, below 4,096 B. Max 14.7 KiB.
-- **Correctness and process exits: pass.** No all-hit misses, wrong reads, errors or failed processes on
-  any backend, including libmdbx. No libmdbx lock error appeared in build logs (successful fillers'
-  stderr isn't logged); the forced conflict test above exercised the retry.
+- **SQLite: pass.** kstash beat both page sizes on every judged row: lookups, open, cold publish, edit lookups, publish and total, bytes written, syscalls, disk, fill throughput and longest batch.
+- **LMDB: pass.** Faster on small, scattered and together lookups and at every edit concurrency. The narrowest lead was 138 µs (run 2, K = 1: 1,921.5 vs 2,059.5 µs).
+- **Space and writes: pass.** Apparent and allocated disk 246 MiB, below the 281.6 MiB limit. Mean bytes written per edit 1,794 / 2,361 / 2,432 at K = 1 / 4 / 12 in each run, below 4,096 B. Max 14.7 KiB.
+- **Correctness and process exits: pass.** No all-hit misses, wrong reads, errors or failed processes on any backend, including libmdbx. No libmdbx lock error appeared in build logs (successful fillers' stderr isn't logged); the forced conflict test above exercised the retry.
 
 | | kstash | sqlite | sqlite16k | lmdb | mdbx |
 |---|---|---|---|---|---|
@@ -220,36 +135,17 @@ backend order).
 | errors | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
 | crashed or failed processes | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 | 0 · 0 |
 
-All kstash cold builds missed all 5,000 keys. Median time awaiting the lock, including rechecks, was
-3.12 · 3.64 ms at K = 4 and 12.01 · 11.64 ms at K = 12. **The slowest K = 12 cold publish spent 658 of
-666 ms waiting** (run 2; in the earlier session, 73 of 82 ms). Four cold builds and seven first edits
-waited over 600 ms each. A different cold publish took 659 ms with only 16 ms waiting. That split is
-consistent with a slow first segment roll (below), but the gate didn't time individual syncs. We didn't
-reproduce the 658 ms wait or establish its cause. Waits and p95 are diagnostics, not part of the median bar.
+All kstash cold builds missed all 5,000 keys. Median time awaiting the lock, including rechecks, was 3.12 · 3.64 ms at K = 4 and 12.01 · 11.64 ms at K = 12. **The slowest K = 12 cold publish spent 658 of 666 ms waiting** (run 2; in the earlier session, 73 of 82 ms). Four cold builds and seven first edits waited over 600 ms each. A different cold publish took 659 ms with only 16 ms waiting. That split is consistent with a slow first segment roll (below), but the gate didn't time individual syncs. We didn't reproduce the 658 ms wait or establish its cause. Waits and p95 are diagnostics, not part of the median bar.
 
 ### Where the time went
 
-**K = 12 lock tail.** At the default budget the eighth cold writer rolls the segment. The first appends
-5,509,264 bytes; each later one adds 432,424 (400 private keys). Seven fit in 8 MiB, eight don't. A stall
-then can block four more cold writers and the seven earlier writers' first edits. Creation does no syncs.
-With no intervening rebuild, the first roll syncs `index.1` under the writer lock to make its size durable
-before renaming the new manifest (`DESIGN.md` §9 I10, §§10.3–10.4, §§10.6–10.7).
+**K = 12 lock tail.** At the default budget the eighth cold writer rolls the segment. The first appends 5,509,264 bytes; each later one adds 432,424 (400 private keys). Seven fit in 8 MiB, eight don't. A stall then can block four more cold writers and the seven earlier writers' first edits. Creation does no syncs. With no intervening rebuild, the first roll syncs `index.1` under the writer lock to make its size durable before renaming the new manifest (`DESIGN.md` §9 I10, §§10.3–10.4, §§10.6–10.7).
 
-Separate from the gate: 500 fresh stores, K = 12, each worktree running a cold build then one edit in
-fresh processes. We timed `flock` and `fsync` alongside `kstash_stats`. Per cold publish, median / p99 / max:
-12.24 / 33.23 / 52.63 ms waiting, 1.80 / 7.16 / 13.67 ms holding the lock, 10 / 29 / 35 lock attempts.
-Every store rolled once; none rebuilt.
+Separate from the gate: 500 fresh stores, K = 12, each worktree running a cold build then one edit in fresh processes. We timed `flock` and `fsync` alongside `kstash_stats`. Per cold publish, median / p99 / max: 12.24 / 33.23 / 52.63 ms waiting, 1.80 / 7.16 / 13.67 ms holding the lock, 10 / 29 / 35 lock attempts. Every store rolled once; none rebuilt.
 
-A separate trace showed the same split: four cold builds and seven first edits waited behind the eighth
-cold writer. It held the lock for 76.43 ms, 72.66 ms in `fsync(index.1)` alone. The process that waited
-longest made 90 attempts; other writers held the lock for 100.96 of its 102.37 ms wait. Queueing instead
-of polling can't shorten a writer's sync. A 102 ms btrfs transaction commit coincided with the trace;
-the next host check also detected unrelated tests.
+A separate trace showed the same split: four cold builds and seven first edits waited behind the eighth cold writer. It held the lock for 76.43 ms, 72.66 ms in `fsync(index.1)` alone. The process that waited longest made 90 attempts; other writers held the lock for 100.96 of its 102.37 ms wait. Queueing instead of polling can't shorten a writer's sync. A 102 ms btrfs transaction commit coincided with the trace; the next host check also detected unrelated tests.
 
-**Cold publish.** Separate from the gate: alternate two release executables on fresh stores, reversing order
-on each pair. 30 pairs at K = 1, 12 at K = 4, 10 at K = 12. Each worktree runs as a fresh process. Median ms
-per process, including contention. Each row compares just that change against the preceding implementation;
-the last pairs both endpoints directly. Compare within rows: in particular, sync time varies between sessions.
+**Cold publish.** Separate from the gate: alternate two release executables on fresh stores, reversing order on each pair. 30 pairs at K = 1, 12 at K = 4, 10 at K = 12. Each worktree runs as a fresh process. Median ms per process, including contention. Each row compares just that change against the preceding implementation; the last pairs both endpoints directly. Compare within rows: in particular, sync time varies between sessions.
 
 | change | K = 1 | K = 4 | K = 12 |
 |---|---:|---:|---:|
@@ -259,43 +155,13 @@ the last pairs both endpoints directly. Compare within rows: in particular, sync
 | reserve batch metadata, skip probes without an index | 5.76 → 5.44 | 10.48 → 10.26 | 20.97 → 19.40 |
 | all four | 14.92 → 5.81 | 23.73 → 10.39 | 41.88 → 19.51 |
 
-- Creation has no earlier work to protect. Keep the atomic manifest rename; drop all four syncs. The first
-  roll syncs the initial index before switching manifests, unless a rebuild has replaced and synced it already.
-  Power loss before that switch can lose the whole epoch (`DESIGN.md` §11). At K = 1 `strace -c` now sees
-  three `pwrite64` calls (manifest, segment, index), down from 433, and no `fsync`.
-- Waiters can verify shared records in parallel. After each busy 3 ms interval they refresh as readers and
-  compact the batch; only surviving keys need the locked recheck. A fully redundant batch needs no lock if
-  there are no promotions. These worktrees have private keys, so they generally still need it. Median K = 12
-  time awaiting the lock, **including** these checks: 30.81 → 11.60 ms across all four changes.
-- One sequential 8 MiB image instead of merged slot writes wasn't worth it. At K = 1 it took 9.19 vs 9.37 ms
-  and wrote 13.90 vs 11.38 MB including records; at K = 4 and 12 it took 18.84 and 31.47 vs 14.39 and 27.04 ms.
-  With 1 MiB of slots the same merge rule already gives a single index write and just 6.56 MB in total.
-  On later writers, closer slots mean more gap bytes copied but fewer calls (K = 12 median 573 → 925 kB,
-  331 → 84 writes). Bigger initial batches can start larger.
-- Simply lowering the rebuild floor to 1 MiB took four rebuilds (2, 4, 8, 16 MiB) in the 4.7-budget fill.
-  One scattered trial starting at 4 MiB and growing at ¾ occupancy failed the all-hit check (the experimental
-  script didn't distinguish a miss from an error or wrong hit); two repeat trials passed.
-  Instead, grow the small table at ½ occupancy directly to the existing budget-based floor. Keep the ¼-size
-  shrink threshold. In two opposite-order pairs against an 8 MiB start, scattered lookups were 5.57 · 5.60 vs
-  5.62 · 5.56 ms, with no misses. Longest fill batches were 83 · 99 vs 82 · 96 ms. First-budget µs/entry:
-  20.9 · 20.3 vs 18.8 · 20.6; last: 23.6 · 22.2 vs 20.8 · 23.8. The extra rebuild costs writes: two rebuilds
-  (8 + 16 MiB of slots) vs one (16 MiB), ~1,618 vs ~1,587 MiB total across the fillers (sampled `wchar`).
-  A separate trace of `pwrite` between index growth and sync confirmed the rebuild byte counts.
-- Before locking at K = 1, temporary monotonic timers around each part of record preparation (40 fresh
-  processes, medians, timer overhead included) measured 4.33 ms: 2.49 appending header, key, value and padding
-  to the batch, 0.97 computing both checks, 0.30 fingerprinting and deduplicating, 0.30 growing the record list,
-  0.15 probing the absent index. Reserving the entire byte buffer barely changed serialization (2.43 ms), and
-  would allocate for duplicates and rejected values. Reserve metadata instead. The gate binary has no added
-  instrumentation.
+- Creation has no earlier work to protect. Keep the atomic manifest rename; drop all four syncs. The first roll syncs the initial index before switching manifests, unless a rebuild has replaced and synced it already. Power loss before that switch can lose the whole epoch (`DESIGN.md` §11). At K = 1 `strace -c` now sees three `pwrite64` calls (manifest, segment, index), down from 433, and no `fsync`.
+- Waiters can verify shared records in parallel. After each busy 3 ms interval they refresh as readers and compact the batch; only surviving keys need the locked recheck. A fully redundant batch needs no lock if there are no promotions. These worktrees have private keys, so they generally still need it. Median K = 12 time awaiting the lock, **including** these checks: 30.81 → 11.60 ms across all four changes.
+- One sequential 8 MiB image instead of merged slot writes wasn't worth it. At K = 1 it took 9.19 vs 9.37 ms and wrote 13.90 vs 11.38 MB including records; at K = 4 and 12 it took 18.84 and 31.47 vs 14.39 and 27.04 ms. With 1 MiB of slots the same merge rule already gives a single index write and just 6.56 MB in total. On later writers, closer slots mean more gap bytes copied but fewer calls (K = 12 median 573 → 925 kB, 331 → 84 writes). Bigger initial batches can start larger.
+- Simply lowering the rebuild floor to 1 MiB took four rebuilds (2, 4, 8, 16 MiB) in the 4.7-budget fill. One scattered trial starting at 4 MiB and growing at ¾ occupancy failed the all-hit check (the experimental script didn't distinguish a miss from an error or wrong hit); two repeat trials passed. Instead, grow the small table at ½ occupancy directly to the existing budget-based floor. Keep the ¼-size shrink threshold. In two opposite-order pairs against an 8 MiB start, scattered lookups were 5.57 · 5.60 vs 5.62 · 5.56 ms, with no misses. Longest fill batches were 83 · 99 vs 82 · 96 ms. First-budget µs/entry: 20.9 · 20.3 vs 18.8 · 20.6; last: 23.6 · 22.2 vs 20.8 · 23.8. The extra rebuild costs writes: two rebuilds (8 + 16 MiB of slots) vs one (16 MiB), ~1,618 vs ~1,587 MiB total across the fillers (sampled `wchar`). A separate trace of `pwrite` between index growth and sync confirmed the rebuild byte counts.
+- Before locking at K = 1, temporary monotonic timers around each part of record preparation (40 fresh processes, medians, timer overhead included) measured 4.33 ms: 2.49 appending header, key, value and padding to the batch, 0.97 computing both checks, 0.30 fingerprinting and deduplicating, 0.30 growing the record list, 0.15 probing the absent index. Reserving the entire byte buffer barely changed serialization (2.43 ms), and would allocate for duplicates and rejected values. Reserve metadata instead. The gate binary has no added instrumentation.
 
-**Lookups.** Open is timed separately. It includes mapping the index (LMDB: data file); kstash
-maps the first segment on demand during lookup. The following measurements are separate from the gate.
-Fresh release processes, 1 MiB of slots, default builds. For each backend, 200 small all-hit builds and
-200 / 400 / 720 edit builds at K = 1 / 4 / 12. At K ≤ 4 the processes shared a set of K CPUs; at 12 all
-hardware threads were available. Timed as in the gate, with `getrusage` around each window. Only samples
-from `perf record -k mono -e cycles:u -c 61007` inside the lookup timestamps count, not key generation,
-caller verification or publishing. Times and minor faults are process medians; percentages are approximate
-shares of sampled user cycles, **not** additive wall times. System time includes fault handling.
+**Lookups.** Open is timed separately. It includes mapping the index (LMDB: data file); kstash maps the first segment on demand during lookup. The following measurements are separate from the gate. Fresh release processes, 1 MiB of slots, default builds. For each backend, 200 small all-hit builds and 200 / 400 / 720 edit builds at K = 1 / 4 / 12. At K ≤ 4 the processes shared a set of K CPUs; at 12 all hardware threads were available. Timed as in the gate, with `getrusage` around each window. Only samples from `perf record -k mono -e cycles:u -c 61007` inside the lookup timestamps count, not key generation, caller verification or publishing. Times and minor faults are process medians; percentages are approximate shares of sampled user cycles, **not** additive wall times. System time includes fault handling.
 
 | workload | open µs | lookup µs | copy | mix32 | CRC32C | minor faults | system µs |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -308,35 +174,15 @@ shares of sampled user cycles, **not** additive wall times. System time includes
 | kstash edit K = 12 | 144 | 3,183 | 22% | 18% | 19% | 46 | 98 |
 | LMDB edit K = 12 | 94 | 3,423 | 19% | — | — | 240 | 169 |
 
-At K = 1 the rest of kstash's edit path was mapped reads outside the copy (23%), segment lookup (11%),
-fingerprinting and probing (5%) and other work (5%). LMDB spent 39% in node search alone. The two checks
-are work LMDB doesn't do, but not all the cycles in those functions are inherent in verification. Likewise,
-the mapped-read percentage includes generated code for propagating success through a fallible interface.
+At K = 1 the rest of kstash's edit path was mapped reads outside the copy (23%), segment lookup (11%), fingerprinting and probing (5%) and other work (5%). LMDB spent 39% in node search alone. The two checks are work LMDB doesn't do, but not all the cycles in those functions are inherent in verification. Likewise, the mapped-read percentage includes generated code for propagating success through a fallible interface.
 
-**How much is code generation?** A sample at an instruction following a load can include stalls earlier
-in the pipeline. Rather than assigning all those cycles to the compiler, we measured three successive
-changes to x86-64 machine code in disposable copies of the release executable. No relinking or moving
-other code; same format, I/O, verification and caller's check. None of these changes is in the gate binary.
+**How much is code generation?** A sample at an instruction following a load can include stalls earlier in the pipeline. Rather than assigning all those cycles to the compiler, we measured three successive changes to x86-64 machine code in disposable copies of the release executable. No relinking or moving other code; same format, I/O, verification and caller's check. None of these changes is in the gate binary.
 
-1. **Mapped results.** At the slot read and the shared header/value read site, `Mapping.read_at` returns
-   a bool in `al`. Even though this arm cannot produce an I/O error, `bool!IoError` materialization stores
-   the bool, padding and tag with widths 1, 1, 2, 1. For example, `mov ecx,[rbp-0x30]` spans three stores;
-   then `movzx rax,byte [rbp-0x2c]; test rax,rax` tests the error tag, followed by another spill and reload.
-   Jump straight from `movzx rax,al` to the existing bool test or epilogue. False is still false.
-2. **Cached segment.** Same pattern for `?File!IoError` on a segment-cache hit. Forward the cached file ID
-   and presence byte (`eax`, `cl`) directly to the output stores, not through the padded stack result.
-   Leave uncached opens and errors alone.
-3. **`mix32` loop.** `mov r8,[...]; xor lane,r8; movabs r8,0x9e3779b97f4a7c15; imul lane,r8; rol lane,31`
-   four times per block → load the multiplier once before the loop, `xor lane,[...]; imul lane,r8;
-   rol lane,31`. The loop test already checks carry on `i + 32` and compares it with `rest.len()`;
-   don't repeat `i ≤ i + 32 ≤ rest.len()` inside. Same four lanes, number of rounds, tail and finalizer.
+1. **Mapped results.** At the slot read and the shared header/value read site, `Mapping.read_at` returns a bool in `al`. Even though this arm cannot produce an I/O error, `bool!IoError` materialization stores the bool, padding and tag with widths 1, 1, 2, 1. For example, `mov ecx,[rbp-0x30]` spans three stores; then `movzx rax,byte [rbp-0x2c]; test rax,rax` tests the error tag, followed by another spill and reload. Jump straight from `movzx rax,al` to the existing bool test or epilogue. False is still false.
+2. **Cached segment.** Same pattern for `?File!IoError` on a segment-cache hit. Forward the cached file ID and presence byte (`eax`, `cl`) directly to the output stores, not through the padded stack result. Leave uncached opens and errors alone.
+3. **`mix32` loop.** `mov r8,[...]; xor lane,r8; movabs r8,0x9e3779b97f4a7c15; imul lane,r8; rol lane,31` four times per block → load the multiplier once before the loop, `xor lane,[...]; imul lane,r8; rol lane,31`. The loop test already checks carry on `i + 32` and compares it with `rest.len()`; don't repeat `i ≤ i + 32 ≤ rest.len()` inside. Same four lanes, number of rounds, tail and finalizer.
 
-**Paired savings, µs per 5,000 lookups.** Compare each variant **against stock**, not against the previous
-column. Matching stores, fresh processes; shuffle the four executables for each build number. Launch K
-worktrees together, finish the wave before the next variant (unlike the gate's independent edit loops).
-Take the median within each wave, then the median of paired differences. Brackets: central 95% of 5,000
-bootstrap resamples of whole 20-build store sequences. As with the profiles, CPU affinity limited runs to
-one CPU for small and K = 1, four for K = 4. Background load varied; one-minute load 3.0–5.7 at step ends.
+**Paired savings, µs per 5,000 lookups.** Compare each variant **against stock**, not against the previous column. Matching stores, fresh processes; shuffle the four executables for each build number. Launch K worktrees together, finish the wave before the next variant (unlike the gate's independent edit loops). Take the median within each wave, then the median of paired differences. Brackets: central 95% of 5,000 bootstrap resamples of whole 20-build store sequences. As with the profiles, CPU affinity limited runs to one CPU for small and K = 1, four for K = 4. Background load varied; one-minute load 3.0–5.7 at step ends.
 
 | workload | paired waves | stock µs | mapped only | both result paths | both + loop |
 |---|---:|---:|---:|---:|---:|
@@ -345,23 +191,10 @@ one CPU for small and K = 1, four for K = 4. Background load varied; one-minute 
 | edit K = 4 | 320 | 1,802 | 12.5 [−11, 36] | −12.8 | 67.3 [39, 109] |
 | edit K = 12 | 240 | 2,060 | 44.5 [40, 50] | 55 | 156.3 [149, 162] |
 
-The mapped-result effect is small at K = 1 and unresolved at K = 4. The segment change isn't a consistent
-win. Most of the combined saving came from the loop: pairing the last two variants directly gave 79.5 µs
-on small and 79.5 / 89.8 / 95.8 µs on edits. As a cross-check, `perf stat` over whole fresh K = 1 edit
-processes (80 per executable) gave median user instruction counts of 86.33M → 86.04M → 85.93M → 83.67M;
-LMDB 76.30M. Those counts include the harness, not just the timed windows.
+The mapped-result effect is small at K = 1 and unresolved at K = 4. The segment change isn't a consistent win. Most of the combined saving came from the loop: pairing the last two variants directly gave 79.5 µs on small and 79.5 / 89.8 / 95.8 µs on edits. As a cross-check, `perf stat` over whole fresh K = 1 edit processes (80 per executable) gave median user instruction counts of 86.33M → 86.04M → 85.93M → 83.67M; LMDB 76.30M. Those counts include the harness, not just the timed windows.
 
-**Previous losses.** In the earlier session the two losing edit medians trailed LMDB by 0.5 µs at K = 1
-and 34 µs at K = 4. The measured codegen savings together exceed both gaps, even with both checks on every
-hit. The mapped spill alone is large enough for the former but doesn't establish the latter. These are
-counterfactuals on this host, not proof of the cause of a particular earlier timing difference. The library
-hasn't changed on Linux; the swing to a strict win illustrates session variation.
+**Previous losses.** In the earlier session the two losing edit medians trailed LMDB by 0.5 µs at K = 1 and 34 µs at K = 4. The measured codegen savings together exceed both gaps, even with both checks on every hit. The mapped spill alone is large enough for the former but doesn't establish the latter. These are counterfactuals on this host, not proof of the cause of a particular earlier timing difference. The library hasn't changed on Linux; the swing to a strict win illustrates session variation.
 
-The C boundary is per window, not per key. A C loop on an open handle (11 × 1M empty `kstash_get_many`
-calls) took a median 34.6 ns/call **including** argument checks and the refresh clock. Even charging the
-whole cost as export overhead gives ~0.2 µs for six windows, not tens of µs.
+The C boundary is per window, not per key. A C loop on an open handle (11 × 1M empty `kstash_get_many` calls) took a median 34.6 ns/call **including** argument checks and the refresh clock. Even charging the whole cost as export overhead gives ~0.2 µs for six windows, not tens of µs.
 
-**Source changes not adopted.** With other tests running, we randomized executable order for each K = 1
-edit on matching stores. Reading the fixed key words directly and shifting the final partial word out of
-a full load made no clear difference (1 µs slower, 640 pairs). Iterating `mix32` in `chunks(32)` cost
-124 µs (480 pairs). Neither justified changing the library.
+**Source changes not adopted.** With other tests running, we randomized executable order for each K = 1 edit on matching stores. Reading the fixed key words directly and shifting the final partial word out of a full load made no clear difference (1 µs slower, 640 pairs). Iterating `mix32` in `chunks(32)` cost 124 µs (480 pairs). Neither justified changing the library.

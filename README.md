@@ -1,50 +1,51 @@
-# kstash
+# kstash — **K**ill-**S**afe **T**hrowaway **A**rtifact **S**tore, **H**ash-keyed
 
-kstash is an embedded cache for compiler outputs, shaders, bytecode and other data you can recompute.
-Many short-lived processes on one machine can share a directory. There is no daemon. The store is written in
-[Kova](https://github.com/kovalang-org/kova) and ships as a C library.
+A crash-safe, daemonless cache for build artifacts shared by many processes: a lost or damaged entry reads as a miss, never as wrong data. Plain C ABI.
 
-Use it when **a miss costs time, but a wrong hit breaks the result**. Hash *all* inputs, including dependencies,
-settings, target and producer version, into a 32-byte key. A key must name the same bytes forever. A put for a
-key already present does not replace its value.
+## Why kstash?
 
-Don't use it for the only copy of anything, mutable state, transactions, ordered queries or cross-machine
-sharing. There are no deletes, range scans or snapshots. Use a trusted local directory: checksums detect
-accidental damage, not forged cache entries. This assumes no checksum collision and no values crafted to
-contain valid cache records that a recovery scan could mistake for entries ([verification](DESIGN.md#8-checksum)).
+For compiler outputs, shaders and bytecode, a miss costs time but a wrong hit can silently break a build. With kstash, short-lived processes on one machine share a directory and a disk budget. **Lookups take no locks. Eviction is automatic.** For edits to 1–3 function bodies in our benchmark, kstash wrote a median of 1.0 KiB per build with one process and 1.4 KiB with twelve.
 
-## Build
+- **One file per entry** is simple, but each entry needs an inode. You manage atomic publication and eviction across processes.
+- **SQLite** logs whole pages in WAL mode, even for small changes. Opening the database and preparing statements took longer here than opening kstash.
+- **LMDB** lets you set a map size, but you handle eviction. Deletes free space for reuse without shrinking the file.
+- **A daemon** is another service to run.
 
-[Verified platforms](DESIGN.md#platform-verification): Linux x86-64 (4 KiB pages), Linux arm64 (4 and
-16 KiB pages) and macOS arm64 (16 KiB pages).
+## Build-cache performance
 
-Build natively with a Kova compiler that supports C exports (tested with `e3cc604db`) and a C compiler.
-Linux needs glibc 2.34 or later. On macOS, install Apple's command-line tools.
-Set `KOVA` to the compiler executable (e.g. `export KOVA="$(command -v kova)"` if it's on `PATH`),
-or link `.kova` to its installation directory.
+| Measurement | kstash | SQLite (4 KiB pages) | LMDB |
+|---|---:|---:|---:|
+| 5,000 lookups, 5,000-entry store | 1.65 ms | 4.19 ms | 2.09 ms |
+| 5,000 lookups, full store, scattered | 5.35 ms | 18.5 ms | 10.8 ms |
+| Total cache time per edit, 1 process | 2.02 ms | 4.98 ms | 2.27 ms |
+| Total cache time per edit, 12 concurrent processes | 2.70 ms | 8.31 ms | 3.34 ms |
+| Written per edit, 1 process | 1.0 KiB | 24.1 KiB | 52.1 KiB |
+| Written per edit, 12 concurrent processes | 1.4 KiB | 32.2 KiB | 60.1 KiB |
+| Disk allocated after fill, 256 MiB budget | 246 MiB | 318 MiB | 550 MiB |
 
-```sh
-tools/kova build --release
-k=kova-out/release
-cc -std=c11 -O2 -I"$k" cmd/kstash.c -o "$k/kstash"
-cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
-"$k/example" ./cache
-"$k/example" ./cache    # same two keys, now warm
-```
+[Run 1](bench/README.md#results): AMD Ryzen 5 8600G, Fedora Linux 43, btrfs on NVMe. Fresh processes, warm page cache. Times and write volumes are per-build medians. Writes count bytes passed to write syscalls, not physical disk I/O. Edit totals include open, lookups, publish and close, not compilation.
 
-The build writes `kstash.h`, `libkstash.a` and a shared library (`libkstash.so` on Linux, `libkstash.dylib`
-on macOS) under `kova-out/release/`. Use the matching header; link the archive with `-lm` or link the shared
-library. See the [C example](examples/c/main.c) and [Zig binding](examples/zig/kstash.zig).
+The [benchmark](bench/README.md#backends) adds LRU eviction to SQLite and LMDB. The three stores differ in what they guarantee after power loss.
 
-## C API
+## Use it from any language
 
-Here `derive` computes at most `KSTASH_MAX_VALUE` bytes into the caller's buffer. The application supplies the
-key and inputs. A failed cache open or publish need not fail the build.
+Use the [Zig binding](examples/zig/kstash.zig) or call the [C API](DESIGN.md#14-c-api) from C++, Rust, Go (cgo), Swift, Odin, Nim or Python (ctypes/cffi). Five functions, plain structs, integers and byte buffers. No callbacks.
+
+| Function | What it does |
+|---|---|
+| `kstash_open` | Open a directory, creating it if needed. |
+| `kstash_get_many` | Copy hits into your buffer. Report lengths or `KSTASH_MISS`. |
+| `kstash_put_many` | Store a batch of values, skipping keys already present. |
+| `kstash_stats` | Read counters for this handle. |
+| `kstash_close` | Release the handle. `NULL` is OK. |
+
+Open once per build and [batch the keys](examples/c/main.c). For a single key, fall back to your own `derive` function on a miss or error:
 
 ```c
 #include "kstash.h"
 #include <string.h>
 
+// Your code: write at most KSTASH_MAX_VALUE bytes and return the length.
 uint32_t derive(const void *inputs, uint8_t *out);
 
 uint32_t cached(const char *path, const uint8_t key[32], const void *inputs,
@@ -52,79 +53,66 @@ uint32_t cached(const char *path, const uint8_t key[32], const void *inputs,
     int32_t status;
     Kstash *s = kstash_open(path, strlen(path), (KstashOptions){0}, &status);
     uint32_t len;
-    if (!s || kstash_get_many(s, key, 32, out, KSTASH_MAX_VALUE, &len, 1) != 1 || len == KSTASH_MISS) {
+    int64_t n = s ? kstash_get_many(s, key, 32, out, KSTASH_MAX_VALUE, &len, 1) : 0;
+    if (n != 1 || len == KSTASH_MISS) {
         len = derive(inputs, out);
         if (s) (void)kstash_put_many(s, key, 32, out, len, &len, 1);
     }
-    kstash_close(s);  // NULL is OK
+    kstash_close(s);
     return len;
 }
 ```
 
-In a build, open once and batch the keys:
+## Install
 
-- `kstash_open` creates missing directories. Pass a nonempty path without NUL bytes. Zero options select a
-  256 MiB budget, 1 s writer timeout and no flags. Use one thread at a time per handle. After `fork`, open a new
-  handle in the child. Only `kstash_close` accepts a NULL handle. Always pass a status pointer to `kstash_open`
-  and an output pointer to `kstash_stats`; a buffer may be NULL only if its length is zero. Passing NULL where
-  forbidden aborts the process.
-- `kstash_get_many` takes concatenated keys and returns the **number answered**, including misses, or a negative
-  argument error. For that prefix only, `lens[i]` is `KSTASH_MISS` or the byte length (zero is a hit). Hits are
-  packed in key order in `out`; ignore bytes past their sum. Retry the unanswered suffix with a fresh buffer.
-  `KSTASH_MAX_VALUE` bytes guarantee progress. Keep the buffers separate.
-- `kstash_put_many` takes concatenated keys, packed values and one `uint32_t` length per key. Buffer sizes are
-  bytes except for the length array, whose size is in elements. `KSTASH_OK` does not mean every item was stored.
-  `kstash_stats` gives per-handle counters, including hits, writes, oversized values and dropped inserts.
-  [API details and status codes](DESIGN.md#14-c-api).
+### Prebuilt libraries
+
+<!-- TODO(release): assets not published yet -->
+
+Check [GitHub Releases](https://github.com/kovalang-org/kstash/releases) for `kstash-<version>-<platform>.tar.gz` (`linux-x86_64`, `linux-arm64` or `macos-arm64`). Prebuilt libraries need no Kova installation. If no archive is available, [build from source](#build-from-source).
+
+Unpack `kstash.h`, `libkstash.a`, the shared library (`libkstash.so` or `libkstash.dylib`) and the `kstash` CLI alongside `main.c`, then link:
+
+```sh
+cc -std=c11 -I. main.c libkstash.a -lm -o app
+```
+
+### Build from source
+
+kstash is written in [Kova](https://github.com/kovalang-org/kova). Build natively with Kova at commit `e3cc604db` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory. From the repository root:
+
+```sh
+tools/kova build --release
+k=kova-out/release
+cc -std=c11 -O2 -I"$k" cmd/kstash.c -o "$k/kstash"
+cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
+"$k/example" ./cache    # cold
+"$k/example" ./cache    # warm
+```
+
+[Verified platforms](DESIGN.md#platform-verification): Linux x86-64 and arm64 (glibc 2.34 or later), macOS arm64.
 
 ## Guarantees and limits
 
-- A get returns **exactly the bytes put for that key or a miss**. Readers take no lock. The index only suggests
-  where to look: a hit requires the full key, length and two checksums over the key and value to verify. The
-  library copies bytes into your buffer, never returning pointers into mapped files.
-- Values are 0–1,048,575 bytes. Puts are best effort. A busy writer, full disk, bounded search, eviction, stale
-  reader, killed process or power failure can mean a miss. There is no per-put durability guarantee. Power loss
-  can discard unsynced writes, potentially the whole cache. `KSTASH_SYNC_SEAL` syncs segments when sealed,
-  not every publish.
-- The budget (1 MiB–64 GiB) applies per format version. After a segment roll, live segments, index and manifest
-  fit the budget plus one record. Index growth, rebuilds and budget cuts can temporarily exceed it. Orphans
-  awaiting cleanup and unlinked files pinned by readers can still occupy disk. [Space accounting](DESIGN.md#9-invariants).
-- kstash never shrinks mapped files. External truncation or a media error on a mapped page can still raise
-  `SIGBUS` in the host. See the [contract](DESIGN.md#1-contract).
+- After a process kill, power loss or bit rot, a lookup returns **exactly the bytes put for that key or a miss**.
+- Hash all inputs, including dependencies, flags, target and tool version, into a 32-byte key. Each key must always name the same bytes.
+- Immutable values must be smaller than 1 MiB. Empty values are valid. Puts are best effort. Power loss can erase the whole cache.
+- Set a budget of 1 MiB to 64 GiB per format version (default 256 MiB). Disk usage can [temporarily exceed it](DESIGN.md#9-invariants).
+- Use a trusted local directory. Never cache the only copy of your data. [Checksums](DESIGN.md#8-checksum) detect accidental damage, not forgery.
+- External truncation or a media error on a mapped page can raise `SIGBUS` in your process. See the [full contract](DESIGN.md#1-contract).
 
-## Directory maintenance
+## How it works
 
-Pass the store root, not its `v1/` subdirectory. Use a path without symlinks. Different formats coexist with
-separate budgets.
+Writers append records to segment files. A memory-mapped, open-addressed hash index suggests where to look. Every hit requires a matching key, length and two checksums over the key and value. Starting a new segment evicts the oldest segments as needed to stay within budget.
 
-```sh
-kova-out/release/kstash list ./cache
-kova-out/release/kstash remove ./cache v2   # only if v2 is retired
-```
+[Design](DESIGN.md) · [Why it works](docs/writeup.md) · [Benchmarks](bench/README.md)
 
-`list` reports segment and index counts, apparent bytes in recognized files and the number of foreign entries.
-It does not create a store or lock out writes, so counts can change during a scan.
+The [CLI](DESIGN.md#2-files) lists format versions and disk usage with `kstash list PATH`. Stop **all** users of a retired version before running `kstash remove PATH VERSION`.
 
-**Stop all users of the retired version first.** `remove` takes its writer lock without waiting. That excludes
-an active writer, not readers, queued writers or future opens. It refuses this build's current version, links
-and foreign entries. It checks file names and types, not contents: use only a dedicated cache directory and
-don't rename directories during removal.
+## Testing
 
-## Measurements and tests
+[Simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on Linux x86-64, Linux arm64 and macOS arm64. [Power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. [Test commands](DESIGN.md#running-the-tests)
 
-The [Linux x86-64 benchmarks](bench/README.md#results) compare kstash with SQLite, LMDB and libmdbx on
-fresh-process lookup and publish times, whole edit-build store cost, bytes written and disk usage. The harness
-uses a warm page cache and excludes compilation. The [write-up](docs/writeup.md) explains the design and
-failure tests.
-
-```sh
-# After the build above
-tools/kova test
-tools/kova test --release
-bench/smoke.sh            # static and shared C libraries
-examples/test.sh          # C and Zig 0.17, including cross-language reads
-tests/tool.py             # Python 3
-tests/real_os.py          # crash, corruption, race and fill suites
-```
+## License
 
 [Apache-2.0](LICENSE)
