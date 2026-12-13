@@ -364,6 +364,32 @@ test "duplicate, oversize and present keys are dropped; the first value wins" (
     testing::expect(hit(mut s, 0, 10, io))
 }
 
+test "a repeated key behind a fingerprint collision is still a duplicate" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    // Cancel the first word in the second round, giving two distinct keys the same fp.
+    let a: [32]u8 = [32]u8.filled(0)
+    var b: [32]u8 = [32]u8.filled(0)
+    b[0] = 1
+    b[8..<16] = u64.to_little_endian(fmix64(1))
+    testing::expect(fingerprint(a) == fingerprint(b))
+    var keys = List<u8>.new()
+    keys->append(a)
+    keys->append(b)
+    keys->append(b)
+    for i in 0..<u64(8) {
+        keys->append(test_key(i))
+    }
+    let lens: [11]u32 = [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+    try s->put_many(keys, [7, 8, 9], lens, io)
+    testing::expect(s.stats().written == 10)
+    testing::expect(hits(mut s, 0, 8, 0, io) == 8)
+    var out: [3]u8 = [3]u8.filled(0)
+    var got: [1]u32 = [0]
+    testing::expect(try s->get_many(b, mut out, mut got, io) == 1)
+    testing::expect(got[0] == 1 && out[0] == 7)
+}
+
 test "recheck compacts a larger record over a smaller racing put" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
@@ -401,10 +427,41 @@ test "a dense recheck across index chunks keeps racing puts and their collisions
     )
     testing::expect(s.stats().written == 512)
     s->close_index(io)
+    let before: u64 = s.disk.index_read
     try put_range(mut s, 0, 768, 16, io)
+    // Recheck, collision probes and merged writes share the same locked read, tail included.
+    let size: u64 = index_bytes(s.m.log2_slots)
+    testing::expect(s.disk.index_read - before == size + SAMPLE_PAGES * PAGE)
     testing::expect(s.stats().present == 512 && s.stats().written == 768)
     testing::expect(hits(mut s, 0, 512, 8, io) == 512)
     testing::expect(hits(mut s, 512, 768, 16, io) == 256)
+}
+
+test "a dense publish reserves colliding slots through the partial last page (I3, I16)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
+    try put_one(mut s, 0, 8, io)
+    let last: u64 = s.m.slots() - 1
+    var keys = List<u8>.new()
+    var lens = List<u32>.new()
+    var id: u64 = 1
+    for lens.len() < usize(MAX_PROBE + 1) {
+        if (fp_of(id) & last) == last {
+            keys->append(test_key(id))
+            lens->push(0)
+        }
+        id += 1
+    }
+    try s->put_many(keys, [], lens, io)
+    testing::expect(s.stats().dropped == 1)
+    // Force the next batch to find the same records through the locked table, not the read view.
+    s->close_index(io)
+    try s->put_many(keys, [], lens, io)
+    testing::expect(s.stats().rebuilds == 0)
+    testing::expect(s.stats().present == MAX_PROBE && s.stats().dropped == 2)
+    testing::expect(hit(mut s, 0, 8, io))
 }
 
 test "bad lengths are refused" (sim: testing::World) {
@@ -943,7 +1000,7 @@ test "an index rebuilt under the lock is not fresh: its slots are rechecked and 
 // A record as a writer stamps it in segment `gen`.
 fn record(i: u64, len: u32, gen: u64) List<u8> {
     let k: [32]u8 = test_key(i)
-    var buf = List<u8>.new()
+    var buf: List<u8> = List<u8>.filled(usize(record_size(len)), 0)
     serialise(mut buf, k, test_value(k, len))
     buf[4..<8] = u32.to_little_endian(u32.wrap(gen))
     return buf
@@ -1569,6 +1626,37 @@ test "a promotion reserves its slot even when its append evicts the original" (
     testing::expect(hit(mut s, 0, 1000, io) && hit(mut s, i, 65536 - 48, io))
 }
 
+test "a wipe during promotion discards the old index position (I3, I14)" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(4 * SMALL_BUDGET, io)
+    try put_one(mut s, 0, 0, io)
+    // The last gen is one dense batch from full. A pending promotion will roll into a
+    // smaller epoch, where its original position would extend the index past its end.
+    let m = Manifest{
+        log2_slots: s.m.log2_slots,
+        epoch: s.m.epoch,
+        oldest: ID_LIMIT - 14,
+        active: ID_LIMIT - 1,
+        index_id: s.m.index_id,
+        budget: SMALL_BUDGET,
+    }
+    s.opts.budget = SMALL_BUDGET
+    s.disk->put_file(Name.Manifest, m.encode())
+    var id: u64 = 100
+    for fp_of(id) % m.slots() < 4096 {
+        id += 1
+    }
+    s.disk->put_file(Name.Segment{ gen: m.oldest }, record(id, 0, m.oldest))
+    write_slot(mut s, fp_of(id) % m.slots(), fp_of(id), pack_loc(m.oldest, 0, 0))
+    later(io)
+    testing::expect(hit(mut s, id, 0, io) && s.promos.len() == 1)
+    try put_range(mut s, 1, 33, 2048 - 48, io)
+    testing::expect(s.stats().wipes == 2)
+    let index: ?List<u8> = s.disk.bytes(Name.Index{ id: 1 })
+    testing::expect(index != null && u64(index.len()) == index_bytes(s.m.log2_slots))
+    testing::expect(s.stats().promoted == 0)
+}
+
 test "a promotion-only publish samples occupancy from its first fingerprint" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
@@ -1767,10 +1855,12 @@ test "a manifest at the last gen or index id starts the store again, never an in
         List<u8>.filled(usize(segment_size(SMALL_BUDGET)), 0),
     )
     later(io)
-    try put_one(mut s, 1, 10, io)
+    // A dense batch loaded the old index before the roll. It must not reinstall gen 1's slots.
+    try put_range(mut s, 10, 74, 10, io)
     testing::expect(s.stats().wipes == 2)
     testing::expect(manifest_of(s).active == 1)
-    testing::expect(hit(mut s, 1, 10, io))
+    testing::expect(slot_of(s, fp_of(0)) == null)
+    testing::expect(hits(mut s, 10, 74, 10, io) == 64)
     // The index is missing and its successor id would be 2^63.
     let after: Manifest = manifest_of(s)
     let last_id = Manifest{

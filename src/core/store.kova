@@ -79,7 +79,8 @@ struct Promo {
     gen: u64,
 }
 
-// A record serialised into a batch buffer at `at`; `loc` and `gen` once appended.
+// `at` is the input row until serialisation, then the offset in the batch buffer.
+// `loc` and `gen` are set once appended.
 struct Rec {
     at: usize,
     size: u64,
@@ -443,14 +444,14 @@ pub fn (s: mut Store<D>)->get_many(
 
 // Finds `key` and copies its verified value to the front of `dest` (§10.2 step 2).
 fn (s: mut Store<D>)->lookup(key: []u8, dest: mut []u8, count: bool, io: std::Io) Found {
-    return s->probe(key, fingerprint(key), null, mut dest, count, io)
+    return s->probe(key, fingerprint(key), [], mut dest, count, io)
 }
 
-// `first` is the home slot if it was read in bulk under the writer lock.
+// Dense writers probe the index read under the lock, readers use their mapped view.
 fn (s: mut Store<D>)->probe(
     key: []u8,
     fp: u64,
-    first: ?[16]u8,
+    table: []u8,
     dest: mut []u8,
     count: bool,
     io: std::Io,
@@ -466,8 +467,9 @@ fn (s: mut Store<D>)->probe(
     let home: u64 = fp & (m.slots() - 1)
     var slot: [16]u8 = [16]u8.filled(0)
     for at in home..<(home + MAX_PROBE) {
-        if at == home && first != null {
-            slot = first
+        if table.len() > 0 {
+            let off: usize = usize(at * SLOT_LEN)
+            slot[..] = table[off..<(off + 16)]
         } else if !s->read_or_miss(index, at * SLOT_LEN, mut slot, io) {
             return Found.Miss
         }
@@ -572,42 +574,60 @@ pub fn (s: mut Store<D>)->put_many(keys: []u8, values: []u8, lens: []u32, io: st
         return PutError.BadArguments
     }
     s->maybe_refresh(io)
-    var buf = List<u8>.new()
+    var bytes: usize = 0
     var recs = List<Rec>.new()
     var seen = Map<u64, usize>.new()
     seen->reserve(n)
     if s.index == null {
         recs->reserve(n)
     }
-    var at: usize = 0
     for i in 0..<n {
         let len: u32 = lens[i]
         let key: []u8 = keys[(i * KEY_LEN)..<((i + 1) * KEY_LEN)]
-        let value: []u8 = values[at..<(at + usize(len))]
-        at += usize(len)
         if len > MAX_VALUE {
             s.counts.too_large += 1
             continue
         }
-        // Duplicates in the batch: the first wins. Keys of equal fingerprints but different bytes
-        // (2⁻⁶⁴) both go in.
+        // First value wins. On a fingerprint collision keep probing in `seen` so a
+        // duplicate of either key finds its own first row. The on-disk fp never changes.
         let fp: u64 = fingerprint(key)
-        let first: ?usize = seen.get(fp)
-        if first != null && keys[(first * KEY_LEN)..<((first + 1) * KEY_LEN)] == key {
+        var tag: u64 = fp
+        var first: ?usize = seen.get(tag)
+        for first != null && keys[(first * KEY_LEN)..<((first + 1) * KEY_LEN)] != key {
+            tag +%= 1
+            first = seen.get(tag)
+        }
+        if first != null {
             continue
         }
-        if first == null {
-            seen->put(fp, i)
-        }
-        if s.index != null && s->present(key, fp, null, io) {
+        seen->put(tag, i)
+        if s.index != null && s->present(key, fp, [], io) {
             s.counts.present += 1
             continue
         }
-        recs->push(Rec{ at: buf.len(), size: record_size(len), len: len, fp: fp, .. })
-        serialise(mut buf, key, value)
+        let size: u64 = record_size(len)
+        recs->push(Rec{ at: i, size: size, len: len, fp: fp, .. })
+        bytes += usize(size)
     }
     if recs.len() == 0 && s.promos.len() == 0 {
         return
+    }
+    // Size the buffer for the misses once and copy each value straight into place: growing it
+    // copies whole batches, and appending a borrowed slice copies the value twice.
+    var buf: List<u8> = List<u8>.filled(bytes, 0)
+    var row: usize = 0
+    var at: usize = 0
+    var end: usize = 0
+    for i in 0..<recs.len() {
+        for row < recs[i].at {
+            at += usize(lens[row])
+            row += 1
+        }
+        let key: []u8 = keys[(row * KEY_LEN)..<((row + 1) * KEY_LEN)]
+        let size: usize = usize(recs[i].size)
+        serialise(mut buf[end..<(end + size)], key, values[at..<(at + usize(lens[row]))])
+        recs[i].at = end
+        end += size
     }
     let t0: std::Instant = time::monotonic(io)
     let got: bool!PutError = s->await_writer(mut buf, mut recs, t0, io)
@@ -659,13 +679,13 @@ fn (s: mut Store<D>)->await_writer(
 }
 
 // Whether `key` already reads back, whatever its length (first value wins).
-fn (s: mut Store<D>)->present(key: []u8, fp: u64, first: ?[16]u8, io: std::Io) bool {
+fn (s: mut Store<D>)->present(key: []u8, fp: u64, table: []u8, io: std::Io) bool {
     var scratch: List<u8> = mem::replace(mut s.scratch, List<u8>.new())
-    var found: Found = s->probe(key, fp, first, mut scratch, false, io)
+    var found: Found = s->probe(key, fp, table, mut scratch, false, io)
     match found {
         Found.NoRoom => {
             scratch = List<u8>.filled(usize(found.len), 0)
-            found = s->probe(key, fp, first, mut scratch, false, io)
+            found = s->probe(key, fp, table, mut scratch, false, io)
         }
         Found.Hit, Found.Miss => {}
     }
@@ -676,74 +696,46 @@ fn (s: mut Store<D>)->present(key: []u8, fp: u64, first: ?[16]u8, io: std::Io) b
     }
 }
 
-// Appends header ‖ key ‖ value ‖ padding to `buf`, its `gen` 0 until stamped under the lock.
-fn serialise(buf: mut List<u8>, key: []u8, value: []u8) {
+// Writes header ‖ key ‖ value into `rec`, zeroed and exactly `record_size` bytes, so the
+// padding is already there; `gen` stays 0 until stamped under the lock.
+fn serialise(rec: mut []u8, key: []u8, value: []u8) {
     let len: u32 = u32.wrap(u64(value.len()))
-    buf->append(u32.to_little_endian(len))
-    buf->append(u32.to_little_endian(0))
-    buf->append(u64.to_little_endian(check64(key, value)))
-    buf->append(key)
-    buf->append(value)
-    for _ in 0..<(record_size(len) - u64(HEADER_LEN) - u64(len)) {
-        buf->push(0)
-    }
+    rec[0..<4] = u32.to_little_endian(len)
+    rec[8..<16] = u64.to_little_endian(check64(key, value))
+    rec[16..<48] = key
+    rec[48..<(48 + value.len())] = value
 }
 
-// For dense batches, gather the home slots for the recheck in 64 KiB reads. Bucket
-// record numbers by chunk so we keep just one chunk in memory and preserve put order.
-fn (s: mut Store<D>)->homes(recs: []Rec, io: std::Io) List<[16]u8>!std::IoError {
-    let slots: u64 = s.m.slots()
-    let index: ?File = s.w_index
-    if index == null || u64(recs.len()) < slots / MAX_PROBE {
-        return List<[16]u8>.new()
+// At one put per index page, read the table once (including the probe tail) rather
+// than a pread per probe, per insertion and again for the gaps between writes.
+fn (s: mut Store<D>)->batch_index(n: usize, fresh: bool, io: std::Io) List<u8>!std::IoError {
+    let f: ?File = s.w_index
+    if f == null || u64(n) < s.m.slots() / (PAGE / SLOT_LEN) {
+        return List<u8>.new()
     }
-    let width: u64 = math::min(slots, INDEX_CHUNK)
-    let n: usize = recs.len()
-    var heads = List<usize>.filled(usize(slots / width), n)
-    var next = List<usize>.filled(n, n)
-    for i in 0..<n {
-        let bucket: usize = usize((recs[i].fp & (slots - 1)) / width)
-        next[i] = heads[bucket]
-        heads[bucket] = i
-    }
-    var result = List<[16]u8>.filled(n, [16]u8.filled(0))
-    var chunk = List<u8>.filled(usize(width * SLOT_LEN), 0)
-    for b in 0..<heads.len() {
-        var i: usize = heads[b]
-        if i == n {
-            continue
-        }
-        if !(try s->read(index, u64(b) * width * SLOT_LEN, mut chunk, io)) {
-            return std::IoError.UnexpectedEof
-        }
-        for i != n {
-            let at: usize = usize((recs[i].fp & (width - 1)) * SLOT_LEN)
-            result[i][..] = chunk[at..<(at + 16)]
-            i = next[i]
+    let size: usize = usize(index_bytes(s.m.log2_slots))
+    var table = List<u8>.filled(size, 0)
+    if !fresh {
+        var at: usize = 0
+        for at < size {
+            let end: usize = math::min(size, at + usize(INDEX_CHUNK * SLOT_LEN))
+            if !(try s->read(f, u64(at), mut table[at..<end], io)) {
+                return std::IoError.UnexpectedEof
+            }
+            at = end
         }
     }
-    return result
+    return table
 }
 
 // Recheck against the fresh view: another writer may have put some keys meanwhile.
-fn (s: mut Store<D>)->recheck(
-    buf: mut List<u8>,
-    recs: mut List<Rec>,
-    homes: [][16]u8,
-    io: std::Io,
-) {
+fn (s: mut Store<D>)->recheck(buf: mut List<u8>, recs: mut List<Rec>, table: []u8, io: std::Io) {
     // Compact towards the front. If nothing raced us, no record bytes move under the lock.
     var end: usize = 0
     var count: usize = 0
     for i in 0..<recs.len() {
         let r: Rec = recs[i]
-        let first: ?[16]u8
-        if homes.len() > 0 {
-            first = homes[i]
-        } else {
-            first = null
-        }
-        if s->present(buf[(r.at + 16)..<(r.at + 48)], r.fp, first, io) {
+        if s->present(buf[(r.at + 16)..<(r.at + 48)], r.fp, table, io) {
             s.counts.present += 1
             continue
         }
@@ -773,12 +765,13 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
     if fresh.error != null {
         return PutError.Io{ cause: fresh.error }
     }
+    let epoch: u64 = s.m.epoch
+    let table: List<u8>!std::IoError = s->batch_index(recs.len(), fresh, io)
+    if table.error != null {
+        return PutError.Io{ cause: table.error }
+    }
     if !fresh {
-        let homes: List<[16]u8>!std::IoError = s->homes(recs, io)
-        if homes.error != null {
-            return PutError.Io{ cause: homes.error }
-        }
-        s->recheck(mut buf, mut recs, homes, io)
+        s->recheck(mut buf, mut recs, table, io)
     }
     let appended: !std::IoError = s->append(mut buf, mut recs, io)
     if appended.error != null {
@@ -795,17 +788,12 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
             let len: u32 = loc_len(p.loc)
             var value: List<u8> = List<u8>.filled(usize(len), 0)
             if s->verify(p.gen, loc_off(p.loc), len, p.key, mut value, io) {
+                let at: usize = pbuf.len()
+                pbuf->append(List<u8>.filled(usize(record_size(len)), 0))
+                serialise(mut pbuf[at..], p.key, value)
                 precs->push(
-                    Rec{
-                        at: pbuf.len(),
-                        size: record_size(len),
-                        len: len,
-                        fp: p.fp,
-                        slot: pos,
-                        ..
-                    },
+                    Rec{ at: at, size: record_size(len), len: len, fp: p.fp, slot: pos, .. },
                 )
-                serialise(mut pbuf, p.key, value)
             }
         }
     }
@@ -815,19 +803,26 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
     }
     // Slots. Promotions take theirs first, so no insert of the batch picks them; a record whose
     // segment a roll in this publish evicted already gets none.
-    var writes = List<SlotWrite>.new()
-    var taken = Set<u64>.new()
-    writes->reserve(recs.len() + precs.len())
-    taken->reserve(recs.len() + precs.len())
+    // An exhausted generation can wipe the store during append. Never carry the
+    // old table (or its geometry) across that switch.
+    var slots = SlotBatch{ .. }
+    if epoch == s.m.epoch && table.len() > 0 {
+        slots.dirty = List<bool>.filled((table.len() + usize(PAGE) - 1) / usize(PAGE), false)
+        slots.table = own table
+    } else {
+        slots.writes->reserve(recs.len() + precs.len())
+        slots.taken->reserve(recs.len() + precs.len())
+    }
     for r in precs {
-        if s.m.resolve(loc_gen16(r.loc)) == r.gen {
-            writes->push(SlotWrite{ pos: r.slot, fp: r.fp, loc: r.loc })
-            taken->add(r.slot)
+        // A promotion can itself trigger the wipe. Its new record is live but its
+        // reserved position belongs to the old index, which may even be larger.
+        if epoch == s.m.epoch && s.m.resolve(loc_gen16(r.loc)) == r.gen {
+            slots->add(r.slot, r.fp, r.loc)
             s.counts.promoted += 1
         }
     }
     for r in recs {
-        let found: ?u64!std::IoError = s->free_slot(r.fp, taken, fresh, io)
+        let found: ?u64!std::IoError = s->free_slot(r.fp, slots, fresh, io)
         if found.error != null {
             return PutError.Io{ cause: found.error }
         }
@@ -835,12 +830,11 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
         if pos == null || s.m.resolve(loc_gen16(r.loc)) != r.gen {
             s.counts.dropped += 1
         } else {
-            writes->push(SlotWrite{ pos: pos, fp: r.fp, loc: r.loc })
-            taken->add(pos)
+            slots->add(pos, r.fp, r.loc)
             s.counts.written += 1
         }
     }
-    let wrote: !std::IoError = s->write_slots(mut writes, fresh, io)
+    let wrote: !std::IoError = s->write_slots(own slots, fresh, io)
     if wrote.error != null {
         return PutError.Io{ cause: wrote.error }
     }
@@ -985,11 +979,31 @@ fn (s: mut Store<D>)->promotion_slot(p: Promo, io: std::Io) ?u64 {
     return null
 }
 
+// In a dense batch, installing each live slot in the private table reserves it
+// for subsequent probes. Sparse batches record just the writes and positions.
+struct SlotBatch {
+    table: List<u8> = List<u8>.new(),
+    dirty: List<bool> = List<bool>.new(),
+    writes: List<SlotWrite> = List<SlotWrite>.new(),
+    taken: Set<u64> = Set<u64>.new(),
+}
+
+fn (b: mut SlotBatch)->add(pos: u64, fp: u64, loc: u64) {
+    if b.table.len() == 0 {
+        b.writes->push(SlotWrite{ pos: pos, fp: fp, loc: loc })
+        b.taken->add(pos)
+    } else {
+        let at: usize = usize(pos * SLOT_LEN)
+        b.table[at..<(at + 8)] = u64.to_little_endian(fp)
+        b.table[(at + 8)..<(at + 16)] = u64.to_little_endian(loc)
+        b.dirty[at / usize(PAGE)] = true
+    }
+}
+
 // The first slot from `fp`'s home that is empty or dead and not taken by this batch (§5).
-// A fresh index is still all zeros: only `taken` can rule out a position.
 fn (s: mut Store<D>)->free_slot(
     fp: u64,
-    taken: Set<u64>,
+    slots: SlotBatch,
     fresh: bool,
     io: std::Io,
 ) ?u64!std::IoError {
@@ -999,6 +1013,17 @@ fn (s: mut Store<D>)->free_slot(
     }
     let m: Manifest = s.m
     let home: u64 = fp & (m.slots() - 1)
+    if slots.table.len() > 0 {
+        for pos in home..<(home + MAX_PROBE) {
+            let at: usize = usize(pos * SLOT_LEN)
+            let slot_fp: u64 = u64.from_little_endian(slots.table[at..<(at + 8)])
+            let loc: u64 = u64.from_little_endian(slots.table[(at + 8)..<(at + 16)])
+            if slot_fp == 0 || m.resolve(loc_gen16(loc)) == null {
+                return pos
+            }
+        }
+        return null
+    }
     var buf: [256]u8 = [256]u8.filled(0)
     var at: u64 = home
     let end: u64 = home + MAX_PROBE
@@ -1011,7 +1036,7 @@ fn (s: mut Store<D>)->free_slot(
             let pos: u64 = at + u64(j)
             let slot_fp: u64 = u64.from_little_endian(buf[(j * 16)..<(j * 16 + 8)])
             let loc: u64 = u64.from_little_endian(buf[(j * 16 + 8)..<(j * 16 + 16)])
-            if (slot_fp == 0 || m.resolve(loc_gen16(loc)) == null) && !taken.contains(pos) {
+            if (slot_fp == 0 || m.resolve(loc_gen16(loc)) == null) && !slots.taken.contains(pos) {
                 return pos
             }
         }
@@ -1020,18 +1045,30 @@ fn (s: mut Store<D>)->free_slot(
     return null
 }
 
-// Writes the slots sorted by position; runs at most MERGE_GAP apart merge into one write of the
-// index's current bytes with the new slots applied (§10.3 step 7). Reads and writes one file, the
-// index the hold's manifest names, opened for writing under the lock (I15).
-fn (s: mut Store<D>)->write_slots(
-    writes: mut List<SlotWrite>,
-    fresh: bool,
-    io: std::Io,
-) !std::IoError {
+// Dense batches write contiguous dirty pages, sparse ones sort by position and merge
+// runs at most MERGE_GAP apart. Both use only the locked index handle (I15).
+fn (s: mut Store<D>)->write_slots(slots: own SlotBatch, fresh: bool, io: std::Io) !std::IoError {
     let f: ?File = s.w_index
-    if writes.len() == 0 || f == null {
+    if f == null {
         return
     }
+    if slots.table.len() > 0 {
+        var page: usize = 0
+        for page < slots.dirty.len() {
+            if !slots.dirty[page] {
+                page += 1
+                continue
+            }
+            let lo: usize = page * usize(PAGE)
+            for page < slots.dirty.len() && slots.dirty[page] {
+                page += 1
+            }
+            let hi: usize = math::min(page * usize(PAGE), slots.table.len())
+            try s->write(f, u64(lo), slots.table[lo..<hi], io)
+        }
+        return
+    }
+    var writes: List<SlotWrite> = own slots.writes
     writes->sort_by(fn(a: SlotWrite, b: SlotWrite) bool {
         return a.pos < b.pos
     })

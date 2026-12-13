@@ -18,6 +18,12 @@ The host is shared: `gate.py` runs under `nice 10`, starts at most 12 store proc
 
 `bench/build/bench build|fill key=value…` runs one process by hand; the keys are `Opts` in `bench.zig`. `python3 bench/test_gate.py` tests the comparisons without running the gate. With `build/bench` present it also forces transient and persistent libmdbx open conflicts on a temporary store.
 
+## Put replay
+
+After the release build, run `nice -n 10 bench/replay.sh`. This separate microbenchmark measures process CPU around `kstash_put_many` only, including any helper threads. `wait` and `held` are elapsed times from the lock counters, not CPU. Each row starts a new process with a 1 GiB budget, a 50 ms lock timeout and no flags. `fresh` starts empty; `append` reopens a store seeded with 4,096 other keys. All records must be written without rolls or rebuilds.
+
+The four synthetic streams have mostly sub-KiB values, some around 8 KiB and a few near 1 MiB. Splitting at 4,096 records or three maximum values gives 1, 1, 3 and 10 calls respectively. `SMALL=1` substitutes 64-byte values with the same keys and call boundaries to separate fixed costs from payload work. For a single row, compile `replay.c` as in the script and run `replay EMPTY_DIR 9518 fresh`. A profiler around that command also counts data generation, open and close.
+
 ## Workload
 
 - **Keys**: 32 bytes, Blake3 of the body's module's dependency state and the body's text.
