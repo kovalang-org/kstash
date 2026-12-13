@@ -438,6 +438,8 @@ tests/tool.py             # Python 3
 tests/real_os.py          # crash, corruption, race and fill suites
 ```
 
+CI (`.github/workflows/ci.yml`) runs all of these, plus `tools/kova check` with a format diff, on Linux x86-64, Linux arm64 and macOS arm64 for every push to `main` and every pull request. It builds Kova at the commit in `kova-commit`, which is the pin: change it together with `.kova`. Hosted runners have 4 KiB pages on Linux, so Linux arm64 with 16 KiB pages and the long runs in §17 stay manual.
+
 ## 17. What depends on Kova
 
 If `kova` is on `PATH`, run `export KOVA="$(command -v kova)"` before the [source build](README.md#build-from-source). `tools/kova build --release` writes the matching header, archive and shared library to `kova-out/release/`.

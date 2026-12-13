@@ -1,0 +1,93 @@
+# Every supported platform: format, simulated and unit tests (development and release), the C library in both
+# link modes, the examples, the CLI and the real-OS suites (DESIGN.md §16 "Running the tests").
+#
+# Kova has no releases yet, so each runner builds the compiler at the commit pinned in `kova-commit`, with
+# Kova's own release scripts, and caches it per platform and commit. A cache miss costs a few minutes.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120  # a cache miss builds Kova
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: pin
+        run: echo "commit=$(cat kova-commit)" >> "$GITHUB_OUTPUT"
+
+      # Kova's sources, for its pinned Zig (examples/test.sh needs Zig 0.17) and, on a cache miss, its build.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kovalang-org/kova
+          ref: ${{ steps.pin.outputs.commit }}
+          path: kova-src
+          persist-credentials: false
+
+      - name: Zig, Kova's pinned version
+        run: python3 kova-src/tools/gate/workflow.py zig "$RUNNER_TEMP/toolchains"
+
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kova
+          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
+
+      - name: Build Kova
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 kova-src/tools/release/archive.py --out "$RUNNER_TEMP/dist" ${{ matrix.platform }}
+          tar xzf "$RUNNER_TEMP/dist/kova-${{ matrix.platform }}.tar.gz" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/kova-${{ matrix.platform }}" "$RUNNER_TEMP/kova"
+
+      # Saved before the tests, so a red run keeps the compiler it built.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kova
+          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
+
+      - name: Kova
+        run: |
+          echo "KOVA=$RUNNER_TEMP/kova/kova" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/kova/kova" version
+
+      - name: Check and format
+        run: |
+          tools/kova check
+          git diff --exit-code  # check formats in place: a diff is unformatted code
+
+      - run: tools/kova test
+      - run: tools/kova test --release
+      - run: tools/kova build --release
+      - name: CLI
+        run: cc -std=c11 -O2 -Ikova-out/release cmd/kstash.c -o kova-out/release/kstash
+      - run: bench/smoke.sh
+      - run: examples/test.sh
+      - run: python3 tests/tool.py
+      - run: python3 tests/real_os.py
