@@ -209,23 +209,22 @@ pub fn (d: mut FsDisk)->lock_writer(timeout: std::Duration, io: std::Io) bool!st
     if d.writer_lock != null {
         return true
     }
-    // Lock.open backs off to 50 ms between tries, long enough to miss hundreds of handoffs and
-    // starve a writer. Bound each wait, keeping one deadline for the whole call (0 still tries once).
     let path: String = "${d.dir}/write.lock"
+    // A timed open starts a helper even for an uncontended lock. Try once without it,
+    // then let std handle contention within the original deadline.
     let io_wait: std::Io = io.within(timeout)
-    for {
-        let held: fs::Lock!std::IoError = fs::Lock.open(path, io_wait.within(1ms))
-        if held.error == null {
-            d.writer_lock = own held
-            return true
-        }
-        if held.error != std::IoError.TimedOut || io.timed_out() {
-            return held.error
-        }
-        if io_wait.timed_out() {
-            return false
-        }
+    var held: fs::Lock!std::IoError = fs::Lock.open(path, io.within(0s))
+    if held.error == std::IoError.TimedOut && !io_wait.timed_out() {
+        held = fs::Lock.open(path, io_wait)
     }
+    if held.error == null {
+        d.writer_lock = own held
+        return true
+    }
+    if held.error == std::IoError.TimedOut && !io.timed_out() {
+        return false
+    }
+    return held.error
 }
 
 pub fn (d: mut FsDisk)->unlock_writer(_: std::Io) {

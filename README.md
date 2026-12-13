@@ -79,7 +79,7 @@ cc -std=c11 -I. main.c libkstash.a -lm -o app
 
 ### Build from source
 
-kstash is written in [Kova](https://github.com/kovalang-org/kova). Build natively with Kova at commit `e3cc604db` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory. From the repository root:
+kstash is written in [Kova](https://github.com/kovalang-org/kova). Build natively with Kova at commit `ce9c5c617` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory. From the repository root:
 
 ```sh
 tools/kova build --release

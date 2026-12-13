@@ -265,8 +265,11 @@ test "the writer lock excludes another handle until released" (sim: testing::Wor
     testing::expect(try fs::stat("${path}/v1/write.lock", io) != null)
     // Taking it again from the same handle doesn't wait on itself.
     testing::expect(try a->lock_writer(0s, io))
+    let start: std::Instant = time::monotonic(io)
     testing::expect(!try b->lock_writer(0s, io))
-    testing::expect(!try b->lock_writer(5s, io))
+    testing::expect(time::monotonic(io) == start)
+    testing::expect(!try b->lock_writer(3ms, io))
+    testing::expect(time::monotonic(io) - start == 3ms)
     a->unlock_writer(io)
     testing::expect(try b->lock_writer(0s, io))
     testing::expect(!try a->lock_writer(10ms, io))
@@ -278,13 +281,30 @@ test "the writer lock excludes another handle until released" (sim: testing::Wor
     testing::expect(try a->lock_writer(0s, io))
 }
 
-test "a lock wait that outlives the caller's own deadline is an error" (sim: testing::World) {
+test "the writer lock preserves the caller's deadline and cancellation" (sim: testing::World) {
     let io: std::Io = sim.io()
     let path: String = try fs::mkdtemp(io)
     var a = try FsDisk.open(path, io)
     var b = try FsDisk.open(path, io)
     testing::expect(try a->lock_writer(0s, io))
+    let start: std::Instant = time::monotonic(io)
     testing::expect(b->lock_writer(10s, io.within(1s)).error == std::IoError.TimedOut)
+    testing::expect(time::monotonic(io) - start == 1s)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect(b->lock_writer(10s, io.until(stop.after(1s))).error == std::IoError.Cancelled)
+    testing::expect(time::monotonic(io) - start == 2s)
+    a->unlock_writer(io)
+    testing::expect(b->lock_writer(0s, io.until(stop)).error == std::IoError.Cancelled)
+    testing::expect(try a->lock_writer(0s, io))
+}
+
+test "a writer lock open error is not contention" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = try fs::mkdtemp(io)
+    var d = try FsDisk.open(path, io)
+    try fs::mkdir("${path}/v1/write.lock", io)
+    testing::expect(d->lock_writer(3ms, io).error == std::IoError.IsDir)
 }
 
 // A simulated process: takes the writer lock of the store at `args[1]`, marks `args[1]/held`, then holds the lock
