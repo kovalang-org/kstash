@@ -1,9 +1,6 @@
-# kstash - Kill-Safe Throwaway Artifact Store, Hash-keyed
+# kstash
 
 **An embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine.**
-
-> [!IMPORTANT]
-> kstash is pre-v1, and only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. Prebuilt libraries are on [GitHub Releases](https://github.com/kovalang-org/kstash/releases) from v0.1.0. See [Status](#status).
 
 kstash is built for compiler outputs, shaders, bytecode and other derived data that can always be rebuilt:
 
