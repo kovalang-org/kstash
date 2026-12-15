@@ -1,8 +1,9 @@
 # Every supported platform: format, simulated and unit tests (development and release), the C library in both
 # link modes, the examples, the CLI and the real-OS suites (DESIGN.md §16 "Running the tests").
 #
-# Kova has no releases yet, so each runner builds the compiler at the commit pinned in `kova-commit`, with
-# Kova's own release scripts, and caches it per platform and commit. A cache miss costs a few minutes.
+# Each runner builds the compiler at the commit pinned in `kova-commit` (a release's commit or one between
+# releases), with Kova's own release scripts, and caches it per platform and commit. A cache miss costs a few
+# minutes.
 name: ci
 
 on:

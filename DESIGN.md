@@ -452,7 +452,7 @@ CI (`.github/workflows/ci.yml`) runs all of these, plus `tools/kova check` with 
 
 ## 17. What depends on Kova
 
-If `kova` is on `PATH`, run `export KOVA="$(command -v kova)"` before the [source build](README.md#build-from-source). `tools/kova build --release` writes the matching header, archive and shared library to `kova-out/release/`.
+`tools/kova build --release` ([Build from source](README.md#build-from-source)) writes the matching header, archive and shared library to `kova-out/release/`.
 
 - Simulated kills (16.3): a killed child's `fs::Lock` must be free when `wait` returns, and its in-flight directory calls landed; the pinned Kova has the first.
 - C exports (14): the pinned Kova supports `io` in an `export fn` (C passes none; Kova code passes its own). Build the C library and run tests natively. For `macos-arm64` this needs Kova on Apple silicon with Apple's command-line tools. From Linux `check --target=macos-arm64` skips `osdisk` and the exports (no macOS headers).

@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# The kova this project is built with: $KOVA if set, else the install linked at .kova (ignored by git), which
-# must be the Kova commit pinned in kova-commit.
+# The kova this project is built with: $KOVA if set, else .kova/bin/kova if .kova (ignored by git) exists, else
+# `kova` on the PATH. Whichever it picks must be the Kova commit pinned in kova-commit.
 here=$(cd "$(dirname "$0")/.." && pwd)
-if [ -z "${KOVA:-}" ]; then
-  KOVA=$here/.kova/bin/kova
-  want=$(cut -c1-12 "$here/kova-commit")
-  case "$("$KOVA" version 2>/dev/null)" in
-    *"(commit $want)"*) ;;
-    *) echo "tools/kova: .kova is not Kova $want, the commit in kova-commit; relink it to that commit's install" >&2; exit 1 ;;
-  esac
+want=$(cut -c1-12 "$here/kova-commit")
+if [ -n "${KOVA:-}" ]; then
+  kova=$KOVA
+elif [ -e "$here/.kova" ] || [ -L "$here/.kova" ]; then
+  kova=$here/.kova/bin/kova
+else
+  kova=$(command -v kova) || { echo "tools/kova: no KOVA, .kova or kova on the PATH; kova-commit pins Kova at commit $want" >&2; exit 1; }
 fi
-exec "$KOVA" "$@"
+found=$("$kova" version 2>/dev/null | head -n 1)
+case "$found" in
+  *"(commit $want)"*) ;;
+  *) echo "tools/kova: $kova is ${found:-not runnable}; kova-commit pins Kova at commit $want" >&2; exit 1 ;;
+esac
+exec "$kova" "$@"

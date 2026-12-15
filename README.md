@@ -3,7 +3,7 @@
 **An embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine.**
 
 > [!IMPORTANT]
-> kstash is pre-v1, and prebuilt libraries aren't published yet, so you'll need to [build from source](#quick-start). Currently, only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. See [Status](#status).
+> kstash is pre-v1, and only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. Prebuilt libraries are on [GitHub Releases](https://github.com/kovalang-org/kstash/releases) from v0.1.0. See [Status](#status).
 
 kstash is built for compiler outputs, shaders, bytecode and other derived data that can always be rebuilt:
 
@@ -16,7 +16,35 @@ With 12 build processes sharing one cache, kstash's cache work per edit was ~3×
 
 ## Quick Start
 
-kstash is written in [Kova](https://github.com/kovalang-org/kova). You'll need Kova at commit `ce9c5c617` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory, then from the repository root:
+### C library
+
+From v0.1.0, each [release](https://github.com/kovalang-org/kstash/releases) has a `kstash-<version>-<platform>.tar.gz` archive for `linux-x86_64`, `linux-arm64` and `macos-arm64`. It unpacks to `kstash-<version>-<platform>/` with `kstash.h`, `libkstash.a`, the shared library, the `kstash` CLI and the license, and needs no Kova. Download one with the release's `SHA256SUMS`, check it and unpack it:
+
+```sh
+v=0.1.0 p=linux-x86_64   # or linux-arm64, macos-arm64
+curl -fLO https://github.com/kovalang-org/kstash/releases/download/v$v/kstash-$v-$p.tar.gz
+curl -fLO https://github.com/kovalang-org/kstash/releases/download/v$v/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS   # on macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar xzf kstash-$v-$p.tar.gz
+```
+
+Then build against it, statically with `-lm`, or against the shared library with an rpath to its directory (glibc 2.34 or later; macOS 15.0 or later):
+
+```sh
+d=kstash-$v-$p
+cc -std=c11 -I"$d" main.c "$d/libkstash.a" -lm -o app
+cc -std=c11 -I"$d" main.c -L"$d" -lkstash -Wl,-rpath,"$PWD/$d" -o app   # shared
+```
+
+### Build from source
+
+kstash is written in [Kova](https://github.com/kovalang-org/kova). You'll need Kova 0.1.0 and a C compiler (Apple's command-line tools on macOS). Install Kova with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | KOVA_VERSION=0.1.0 sh
+```
+
+`tools/kova` runs the `kova` on your `PATH` and refuses any other version; set `KOVA` to a `kova` executable, or link `.kova` to a directory holding `bin/kova`, to use that one instead. From the repository root:
 
 ```sh
 # Build libkstash.a, the shared library and kstash.h into kova-out/release/:
@@ -32,23 +60,15 @@ cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
 "$k/example" ./cache
 ```
 
-To use kstash in your own project, copy `kstash.h` and `libkstash.a` next to your code and link with `-lm` (or link `libkstash.so`/`libkstash.dylib` instead):
-
-```sh
-cc -std=c11 -I. main.c libkstash.a -lm -o app
-```
-
-<!-- TODO(release): assets not published yet -->
-
-Once releases are published, [GitHub Releases](https://github.com/kovalang-org/kstash/releases) will have `kstash-<version>-<platform>.tar.gz` archives for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with the header, both libraries and the CLI. These won't need Kova at all.
-
 ### Use from Kova
 
-A Kova package depends on kstash directly, with no C in between. Tags aren't published yet, so for now add a checkout as a path dependency, from your package:
+A Kova package depends on kstash directly, with no C in between. From your package:
 
 ```sh
-kova add ../kstash   # writes kstash = { path = "../kstash" } under [deps]
+kova add https://github.com/kovalang-org/kstash@0.1.0
 ```
+
+This writes `kstash = { git = …, version = "0.1.0", hash = … }` under `[deps]`. To work on kstash and your package side by side, add a checkout as a path dependency instead: `kova add ../kstash`.
 
 Then `import kstash` gives the [Kova API](DESIGN.md#13-kova-api): `kstash::Store` with `open`, `get_many`, `put_many`, `stats` and `close`, the same calls as the C API. For a single key, fall back to your own `derive` on a miss or an error:
 
@@ -198,7 +218,6 @@ _Note 4_: run 1 of 2 on an AMD Ryzen 5 8600G, Fedora 43, btrfs on NVMe, with a w
 - **Pre-v1**: the Kova and C APIs may still change before v1.
 - **Platforms**: Linux (`x86-64`, `arm64`, glibc 2.34 or later) and macOS (Apple silicon). See [platform verification](DESIGN.md#platform-verification).
 - **Testing**: [simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on all three platforms, and [power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. See [test commands](DESIGN.md#running-the-tests).
-- **No prebuilt libraries yet**: build from source until the first release.
 
 ## Docs
 
