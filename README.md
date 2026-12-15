@@ -1,45 +1,85 @@
-# kstash — **K**ill-**S**afe **T**hrowaway **A**rtifact **S**tore, **H**ash-keyed
+# kstash - Kill-Safe Throwaway Artifact Store, Hash-keyed
 
-A crash-safe, daemonless cache for build artifacts shared by many processes: a lost or damaged entry reads as a miss, never as wrong data. Plain C ABI.
+**An embedded C library for caching build artifacts on disk, safe to share between many processes on one machine.**
 
-## Why kstash?
+> [!IMPORTANT]
+> kstash is pre-v1, and prebuilt libraries aren't published yet, so you'll need to [build from source](#quick-start). Currently, only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. See [Status](#status).
 
-For compiler outputs, shaders and bytecode, a miss costs time but a wrong hit can silently break a build. With kstash, short-lived processes on one machine share a directory and a disk budget. **Lookups take no locks. Eviction is automatic.** For edits to 1–3 function bodies in our benchmark, kstash wrote a median of 1.0 KiB per build with one process and 1.4 KiB with twelve.
+kstash is built for compiler outputs, shaders, bytecode and other derived data that can always be rebuilt:
 
-- **One file per entry** is simple, but each entry needs an inode. You manage atomic publication and eviction across processes.
-- **SQLite** logs whole pages in WAL mode, even for small changes. Opening the database and preparing statements took longer here than opening kstash.
-- **LMDB** lets you set a map size, but you handle eviction. Deletes free space for reuse without shrinking the file.
-- **A daemon** is another service to run.
+1. **Never wrong**: every hit is checked against its key, length and two checksums. After a process kill, power loss or bit rot, you get exactly the bytes that were put for that key, or a miss.
+2. **Cheap for short-lived processes**: opening a store takes ~0.1 ms, lookups take no locks, and a typical edit build writes about 1 KiB.
+3. **Bounded disk without a daemon**: set a budget, and kstash evicts old entries by itself as it writes.
+4. **Callable from any language**: five C functions over plain structs and byte buffers, with no callbacks.
 
-## Build-cache performance
+With 12 build processes sharing one cache, kstash's cache work per edit was ~3× faster than SQLite and ~1.2× faster than LMDB, while writing 23–43× fewer bytes. See [Benchmarks](#benchmarks).
 
-| Measurement | kstash | SQLite (4 KiB pages) | LMDB |
-|---|---:|---:|---:|
-| 5,000 lookups, 5,000-entry store | 1.65 ms | 4.19 ms | 2.09 ms |
-| 5,000 lookups, full store, scattered | 5.35 ms | 18.5 ms | 10.8 ms |
-| Total cache time per edit, 1 process | 2.02 ms | 4.98 ms | 2.27 ms |
-| Total cache time per edit, 12 concurrent processes | 2.70 ms | 8.31 ms | 3.34 ms |
-| Written per edit, 1 process | 1.0 KiB | 24.1 KiB | 52.1 KiB |
-| Written per edit, 12 concurrent processes | 1.4 KiB | 32.2 KiB | 60.1 KiB |
-| Disk allocated after fill, 256 MiB budget | 246 MiB | 318 MiB | 550 MiB |
+## Quick Start
 
-[Run 1](bench/README.md#results): AMD Ryzen 5 8600G, Fedora Linux 43, btrfs on NVMe. Fresh processes, warm page cache. Times and write volumes are per-build medians. Writes count bytes passed to write syscalls, not physical disk I/O. Edit totals include open, lookups, publish and close, not compilation.
+kstash is written in [Kova](https://github.com/kovalang-org/kova). You'll need Kova at commit `ce9c5c617` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory, then from the repository root:
 
-The [benchmark](bench/README.md#backends) adds LRU eviction to SQLite and LMDB. The three stores differ in what they guarantee after power loss.
+```sh
+# Build libkstash.a, the shared library and kstash.h into kova-out/release/:
+tools/kova build --release
 
-## Use it from any language
+# Build the CLI and the C example:
+k=kova-out/release
+cc -std=c11 -O2 -I"$k" cmd/kstash.c -o "$k/kstash"
+cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
 
-Use the [Zig binding](examples/zig/kstash.zig) or call the [C API](DESIGN.md#14-c-api) from C++, Rust, Go (cgo), Swift, Odin, Nim or Python (ctypes/cffi). Five functions, plain structs, integers and byte buffers. No callbacks.
+# Run the example twice: the first run fills the cache, the second hits it:
+"$k/example" ./cache
+"$k/example" ./cache
+```
 
-| Function | What it does |
-|---|---|
-| `kstash_open` | Open a directory, creating it if needed. |
-| `kstash_get_many` | Copy hits into your buffer. Report lengths or `KSTASH_MISS`. |
-| `kstash_put_many` | Store a batch of values, skipping keys already present. |
-| `kstash_stats` | Read counters for this handle. |
-| `kstash_close` | Release the handle. `NULL` is OK. |
+To use kstash in your own project, copy `kstash.h` and `libkstash.a` next to your code and link with `-lm` (or link `libkstash.so`/`libkstash.dylib` instead):
 
-Open once per build and [batch the keys](examples/c/main.c). For a single key, fall back to your own `derive` function on a miss or error:
+```sh
+cc -std=c11 -I. main.c libkstash.a -lm -o app
+```
+
+<!-- TODO(release): assets not published yet -->
+
+Once releases are published, [GitHub Releases](https://github.com/kovalang-org/kstash/releases) will have `kstash-<version>-<platform>.tar.gz` archives for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with the header, both libraries and the CLI. These won't need Kova at all.
+
+## The Problem
+
+Build tools cache derived data under a hash of its inputs. With parallel builds, multiple worktrees or a swarm of agents, many short-lived processes on one machine want to share that cache. For this kind of data, a miss only costs time, but a wrong hit can silently break a build.
+
+The usual options all leave work for you:
+
+1. **One file per entry**: simple, but every entry costs an inode, and you have to handle atomic publication and eviction across processes yourself.
+2. **SQLite**: WAL mode logs whole pages even for small changes, and every process pays to open the database and prepare its statements (~4× kstash's open time in our benchmark).
+3. **LMDB**: you set a map size, but eviction is up to you, and deleting entries frees space for reuse without ever shrinking the file.
+4. **A daemon**: yet another service to install, run and keep alive.
+
+## How It Works
+
+kstash does one narrow job: 32-byte hash keys, immutable values, and no deletes, overwrites or transactions. Each feature left out removes a class of states to get right after a crash.
+
+- **Append-only segments**: writers append records to segment files, one writer at a time. kstash never shrinks a file that may be memory-mapped, so its own writes can't crash a reader in another process.
+- **Lock-free, verified lookups**: a memory-mapped hash index only suggests where to look. A hit needs a matching key and length, plus two checksums over the key and value; anything else is a miss.
+- **Built-in eviction**: starting a new segment evicts the oldest ones to stay within budget. Entries that are hit when they're close to eviction get copied forward, so the working set survives.
+- **Cooperative publishing**: while waiting for the writer lock, a process rechecks the store and drops entries another process has already published, so concurrent builds of the same code don't write everything twice.
+- **Copies, not pointers**: values are copied into your buffers, so no pointer into a mapping ever leaves the library.
+
+For the on-disk format, invariants and protocols, see [DESIGN.md](DESIGN.md). For why the design works, see [docs/writeup.md](docs/writeup.md).
+
+## Usage
+
+### C API
+
+Use the [Zig binding](examples/zig/kstash.zig), or call the [C API](DESIGN.md#14-c-api) directly from C, C++, Rust, Go (cgo), Swift, Odin, Nim or Python (ctypes/cffi):
+
+| Function | Description |
+| --- | --- |
+| `kstash_open` | Open a cache directory, creating it if needed |
+| `kstash_get_many` | Copy hits into your buffer, and report each value's length or `KSTASH_MISS` |
+| `kstash_put_many` | Store a batch of values, skipping keys already present |
+| `kstash_stats` | Read counters for this handle |
+| `kstash_close` | Release the handle (`NULL` is OK) |
+
+Open the store once per build and [batch your keys](examples/c/main.c) into as few calls as possible. For a single key, fall back to your own `derive` function on a miss or an error:
 
 ```c
 #include "kstash.h"
@@ -63,56 +103,70 @@ uint32_t cached(const char *path, const uint8_t key[32], const void *inputs,
 }
 ```
 
-## Install
+### CLI
 
-### Prebuilt libraries
-
-<!-- TODO(release): assets not published yet -->
-
-Check [GitHub Releases](https://github.com/kovalang-org/kstash/releases) for `kstash-<version>-<platform>.tar.gz` (`linux-x86_64`, `linux-arm64` or `macos-arm64`). Prebuilt libraries need no Kova installation. If no archive is available, [build from source](#build-from-source).
-
-Unpack `kstash.h`, `libkstash.a`, the shared library (`libkstash.so` or `libkstash.dylib`) and the `kstash` CLI alongside `main.c`, then link:
+Each on-disk format version lives in its own subdirectory (`v1/`, then `v2/` beside it), so old and new library versions can share a cache path without wiping each other. The `kstash` CLI manages these versions:
 
 ```sh
-cc -std=c11 -I. main.c libkstash.a -lm -o app
+# List format versions and their disk usage:
+kstash list ./cache
+
+# Remove a retired format version (stop ALL of its users first):
+kstash remove ./cache v2
 ```
 
-### Build from source
+## Guarantees and Limits
 
-kstash is written in [Kova](https://github.com/kovalang-org/kova). Build natively with Kova at commit `ce9c5c617` and a C compiler (Apple's command-line tools on macOS). Set `KOVA` to the Kova executable or link `.kova` to its installation directory. From the repository root:
+- **Reads**: after a process kill, power loss or bit rot, a lookup returns exactly the bytes put for that key, or a miss.
+- **Keys**: 32-byte hashes of all inputs, including dependencies, flags, target and tool version. A key must always name the same bytes; the first value put for a key wins.
+- **Values**: immutable and smaller than 1 MiB. Empty values are fine.
+- **Writes**: puts are best effort, and power loss can erase the whole cache. Never cache the only copy of your data.
+- **Budget**: 1 MiB to 64 GiB per format version (256 MiB by default). Disk usage can [temporarily exceed it](DESIGN.md#9-invariants).
+- **Trust**: use a trusted local directory. [Checksums](DESIGN.md#8-checksum) catch accidental damage, not forgery.
+- **`SIGBUS`**: something other than kstash truncating its files, or a media error on a mapped page, can raise `SIGBUS` in your process.
 
-```sh
-tools/kova build --release
-k=kova-out/release
-cc -std=c11 -O2 -I"$k" cmd/kstash.c -o "$k/kstash"
-cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
-"$k/example" ./cache    # cold
-"$k/example" ./cache    # warm
-```
+See the [full contract](DESIGN.md#1-contract) for details.
 
-[Verified platforms](DESIGN.md#platform-verification): Linux x86-64 and arm64 (glibc 2.34 or later), macOS arm64.
+## Benchmarks
 
-## Guarantees and limits
+### Build Cache
 
-- After a process kill, power loss or bit rot, a lookup returns **exactly the bytes put for that key or a miss**.
-- Hash all inputs, including dependencies, flags, target and tool version, into a 32-byte key. Each key must always name the same bytes.
-- Immutable values must be smaller than 1 MiB. Empty values are valid. Puts are best effort. Power loss can erase the whole cache.
-- Set a budget of 1 MiB to 64 GiB per format version (default 256 MiB). Disk usage can [temporarily exceed it](DESIGN.md#9-invariants).
-- Use a trusted local directory. Never cache the only copy of your data. [Checksums](DESIGN.md#8-checksum) detect accidental damage, not forgery.
-- External truncation or a media error on a mapped page can raise `SIGBUS` in your process. See the [full contract](DESIGN.md#1-contract).
+Each build is a fresh process that opens the store, looks up 5,000 keys (one per function body of a real Kova program, median value 423 B), publishes its misses in one batch, and closes. Edit builds change 1–3 function bodies, with 1 or 12 worktrees building at once against one store with a 256 MiB budget.
 
-## How it works
+Median per build, lower is better:
 
-Writers append records to segment files. A memory-mapped, open-addressed hash index suggests where to look. Every hit requires a matching key, length and two checksums over the key and value. Starting a new segment evicts the oldest segments as needed to stay within budget.
+| | kstash | SQLite | LMDB |
+| --- | --- | --- | --- |
+| 5,000 lookups, small store | **1.65 ms**<br>(1×) | 4.19 ms<br>(2.54×) | 2.09 ms<br>(1.27×) |
+| 5,000 lookups, full store | **5.35 ms**<br>(1×) | 18.5 ms<br>(3.46×) | 10.8 ms<br>(2.02×) |
+| Cache time per edit, 1 process | **2.02 ms**<br>(1×) | 4.98 ms<br>(2.47×) | 2.27 ms<br>(1.12×) |
+| Cache time per edit, 12 processes | **2.70 ms**<br>(1×) | 8.31 ms<br>(3.08×) | 3.34 ms<br>(1.24×) |
+| Written per edit, 1 process | **1.0 KiB**<br>(1×) | 24.1 KiB<br>(24×) | 52.1 KiB<br>(52×) |
+| Written per edit, 12 processes | **1.4 KiB**<br>(1×) | 32.2 KiB<br>(23×) | 60.1 KiB<br>(43×) |
+| Disk after writing 4.7× the budget | **246 MiB**<br>(1×) | 318 MiB<br>(1.29×) | 550 MiB<br>(2.24×) |
 
-[Design](DESIGN.md) · [Why it works](docs/writeup.md) · [Benchmarks](bench/README.md)
+_Note 1_: neither SQLite nor LMDB bounds its own size, so the benchmark adds what you'd have to write yourself: a byte counter and LRU eviction down to 95% of the budget. None of the three syncs on every publish.
 
-The [CLI](DESIGN.md#2-files) lists format versions and disk usage with `kstash list PATH`. Stop **all** users of a retired version before running `kstash remove PATH VERSION`.
+_Note 2_: the stores promise different things after power loss. kstash can lose entries, which then read as misses. SQLite (4 KiB pages, `synchronous=NORMAL`) can lose recent commits but stays consistent. LMDB (`MDB_NOSYNC`) can lose recent commits or corrupt the database.
 
-## Testing
+_Note 3_: "cache time" covers open, lookups, publish and close, not compilation. "Written" counts bytes passed to write syscalls, not physical disk I/O. The full store's 5,000 entries are scattered among other entries.
 
-[Simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on Linux x86-64, Linux arm64 and macOS arm64. [Power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. [Test commands](DESIGN.md#running-the-tests)
+_Note 4_: run 1 of 2 on an AMD Ryzen 5 8600G, Fedora 43, btrfs on NVMe, with a warm page cache. See [bench/README.md](bench/README.md#results) for both runs, libmdbx, SQLite with 16 KiB pages, every backend's configuration and reproduction steps.
+
+## Status
+
+- **Pre-v1**: the C API may still change before v1.
+- **Platforms**: Linux (`x86-64`, `arm64`, glibc 2.34 or later) and macOS (Apple silicon). See [platform verification](DESIGN.md#platform-verification).
+- **Testing**: [simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on all three platforms, and [power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. See [test commands](DESIGN.md#running-the-tests).
+- **No prebuilt libraries yet**: build from source until the first release.
+
+## Docs
+
+- [DESIGN.md](DESIGN.md): the contract, on-disk format, invariants, full C API and test commands.
+- [docs/writeup.md](docs/writeup.md): what a build cache needs from a store, and why kstash's design delivers it.
+- [bench/README.md](bench/README.md): the benchmark workload, every backend's configuration, full results and how to reproduce them.
+- [examples/](examples/): C and Zig examples.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Licensed under [Apache-2.0](LICENSE).
