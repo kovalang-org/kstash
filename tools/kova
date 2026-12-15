@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
-# The kova this project is built with: $KOVA if set, else the install linked at .kova (ignored by git).
+# The kova this project is built with: $KOVA if set, else the install linked at .kova (ignored by git), which
+# must be the Kova commit pinned in kova-commit.
 here=$(cd "$(dirname "$0")/.." && pwd)
-exec "${KOVA:-$here/.kova/bin/kova}" "$@"
+if [ -z "${KOVA:-}" ]; then
+  KOVA=$here/.kova/bin/kova
+  want=$(cut -c1-12 "$here/kova-commit")
+  case "$("$KOVA" version 2>/dev/null)" in
+    *"(commit $want)"*) ;;
+    *) echo "tools/kova: .kova is not Kova $want, the commit in kova-commit; relink it to that commit's install" >&2; exit 1 ;;
+  esac
+fi
+exec "$KOVA" "$@"
