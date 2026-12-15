@@ -1,0 +1,68 @@
+// A batch of two fixed inputs. Run twice with the same directory: cold, then warm.
+
+import kstash
+import std
+import std::crypto
+import std::stderr
+import std::stdout
+
+// Each key hashes the operation, its version and the input; outputs packed in key order.
+const INPUTS: [2]String = ["upper-v1:hello", "upper-v1:"]
+const VALUES: String = "HELLO"
+const SIZES: [2]u32 = [5, 0]
+
+fn batch(s: mut kstash::Store, io: std::Io) bool!std::IoError {
+    var keys = List<u8>.new()
+    for input in INPUTS {
+        keys->append(crypto::sha256(input))
+    }
+    var out = List<u8>.filled(usize(kstash::MAX_VALUE), 0)
+    var lens: [2]u32 = [0, 0]
+    var first: usize = 0
+    var expected: usize = 0
+    for first < 2 {
+        let n: usize!kstash::ArgumentError = s->get_many(
+            keys[(first * kstash::KEY_LEN)..],
+            mut out,
+            mut lens,
+            io,
+        )
+        if n.error != null || n == 0 {
+            return false
+        }
+        var used: usize = 0
+        for i in 0..<n {
+            let size: u32 = SIZES[first + i]
+            if lens[i] != kstash::MISS {  // a zero length is a hit
+                let got: []u8 = out[used..<(used + usize(lens[i]))]
+                if lens[i] != size || got != VALUES[expected..<(expected + usize(size))].bytes() {
+                    return false
+                }
+                used += usize(lens[i])
+            }
+            expected += usize(size)
+        }
+        first += n  // retry any unanswered suffix with a fresh buffer
+    }
+    let stats: kstash::Stats = s.stats()
+    try stdout::print("hits=${stats.hits} misses=${stats.misses}\n", io)
+    // Publish both for simplicity. Already-present keys are skipped.
+    return stats.misses == 0 || s->put_many(keys, VALUES, SIZES, io).error == null
+}
+
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() != 2 {
+        return 1
+    }
+    var s: kstash::Store!kstash::OpenError = kstash::Store.open(args[1], kstash::Options{ .. }, io)
+    if s.error != null {
+        stderr::print("open: ${s.error}\n", io)
+        return 1
+    }
+    let ok: bool!std::IoError = batch(mut s, io)
+    (own s).close(io)
+    if ok.error != null || !ok {
+        return 1
+    }
+    return 0
+}

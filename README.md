@@ -1,6 +1,6 @@
 # kstash - Kill-Safe Throwaway Artifact Store, Hash-keyed
 
-**An embedded C library for caching build artifacts on disk, safe to share between many processes on one machine.**
+**An embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine.**
 
 > [!IMPORTANT]
 > kstash is pre-v1, and prebuilt libraries aren't published yet, so you'll need to [build from source](#quick-start). Currently, only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. See [Status](#status).
@@ -10,7 +10,7 @@ kstash is built for compiler outputs, shaders, bytecode and other derived data t
 1. **Never wrong**: every hit is checked against its key, length and two checksums. After a process kill, power loss or bit rot, you get exactly the bytes that were put for that key, or a miss.
 2. **Cheap for short-lived processes**: opening a store takes ~0.1 ms, lookups take no locks, and a typical edit build writes about 1 KiB.
 3. **Bounded disk without a daemon**: set a budget, and kstash evicts old entries by itself as it writes.
-4. **Callable from any language**: five C functions over plain structs and byte buffers, with no callbacks.
+4. **Callable from any language**: an idiomatic Kova API and, for any other language, five C functions over plain structs and byte buffers, with no callbacks.
 
 With 12 build processes sharing one cache, kstash's cache work per edit was ~3× faster than SQLite and ~1.2× faster than LMDB, while writing 23–43× fewer bytes. See [Benchmarks](#benchmarks).
 
@@ -41,6 +41,46 @@ cc -std=c11 -I. main.c libkstash.a -lm -o app
 <!-- TODO(release): assets not published yet -->
 
 Once releases are published, [GitHub Releases](https://github.com/kovalang-org/kstash/releases) will have `kstash-<version>-<platform>.tar.gz` archives for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with the header, both libraries and the CLI. These won't need Kova at all.
+
+### Use from Kova
+
+A Kova package depends on kstash directly, with no C in between. Tags aren't published yet, so for now add a checkout as a path dependency, from your package:
+
+```sh
+kova add ../kstash   # writes kstash = { path = "../kstash" } under [deps]
+```
+
+Then `import kstash` gives the [Kova API](DESIGN.md#13-kova-api): `kstash::Store` with `open`, `get_many`, `put_many`, `stats` and `close`, the same calls as the C API. For a single key, fall back to your own `derive` on a miss or an error:
+
+```kova
+import kstash
+import std
+
+// Your code: the value for `inputs`, at most kstash::MAX_VALUE bytes.
+fn derive(inputs: []u8) List<u8> {
+    return inputs.clone()
+}
+
+pub fn cached(path: String, key: [32]u8, inputs: []u8, io: std::Io) List<u8> {
+    var s: kstash::Store!kstash::OpenError = kstash::Store.open(path, kstash::Options{ .. }, io)
+    if s.error != null {
+        return derive(inputs)  // a failed open needn't fail the build
+    }
+    var out = List<u8>.filled(usize(kstash::MAX_VALUE), 0)
+    var lens: [1]u32 = [kstash::MISS]
+    let n: usize!kstash::ArgumentError = s->get_many(key, mut out, mut lens, io)
+    if n.error == null && n == 1 && lens[0] != kstash::MISS {
+        out->keep_first(usize(lens[0]))
+    } else {
+        out = derive(inputs)
+        if s->put_many(key, out, [u32(out.len())], io).error != null {}
+    }
+    (own s).close(io)
+    return out
+}
+```
+
+For batches, see the [Kova example](examples/kova/src/main.kova).
 
 ## The Problem
 
@@ -155,17 +195,17 @@ _Note 4_: run 1 of 2 on an AMD Ryzen 5 8600G, Fedora 43, btrfs on NVMe, with a w
 
 ## Status
 
-- **Pre-v1**: the C API may still change before v1.
+- **Pre-v1**: the Kova and C APIs may still change before v1.
 - **Platforms**: Linux (`x86-64`, `arm64`, glibc 2.34 or later) and macOS (Apple silicon). See [platform verification](DESIGN.md#platform-verification).
 - **Testing**: [simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on all three platforms, and [power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. See [test commands](DESIGN.md#running-the-tests).
 - **No prebuilt libraries yet**: build from source until the first release.
 
 ## Docs
 
-- [DESIGN.md](DESIGN.md): the contract, on-disk format, invariants, full C API and test commands.
+- [DESIGN.md](DESIGN.md): the contract, on-disk format, invariants, full Kova and C APIs and test commands.
 - [docs/writeup.md](docs/writeup.md): what a build cache needs from a store, and why kstash's design delivers it.
 - [bench/README.md](bench/README.md): the benchmark workload, every backend's configuration, full results and how to reproduce them.
-- [examples/](examples/): C and Zig examples.
+- [examples/](examples/): C, Kova and Zig examples.
 
 ## License
 

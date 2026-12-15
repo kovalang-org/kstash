@@ -293,30 +293,40 @@ Cost: 3 syncs per roll (+1 for the initial index on its first roll, +1 with `syn
 
 ## 13. Kova API
 
-The core is generic over the disk (§15) and every function takes `io: std::Io` last. Keys are a flat `[]u8` of 32-byte keys, as at the C boundary, so neither side converts.
+The root module `kstash` is the Kova API, and the only module other packages can import: `core` is not `public` in `kova.toml`, so its `pub` items stay inside the package. Every function but `valid` and `stats` takes `io: std::Io` last. Keys are a flat `[]u8` of 32-byte keys, as at the C boundary, so neither side converts.
 
 ```
-pub struct Options { pub budget: u64 = 256 MiB, pub lock_timeout: std::Duration = 1s, pub sync_seal: bool = false }
-pub enum OpenError { BadOptions }
-pub enum ArgumentError { BadLengths }
-pub enum PutError { BadArguments, Busy, Io { cause: std::IoError } }
-pub struct Stats { ... }                                              // the fields of KstashStats (§14)
-pub fn Store<D: Disk>.open(disk: own D, opts: Options, io) Store<D>!OpenError
-pub fn (s: mut Store<D>)->get_many(keys: []u8, out: mut []u8, lens: mut []u32, io) usize!ArgumentError
-pub fn (s: mut Store<D>)->put_many(keys: []u8, values: []u8, lens: []u32, io) !PutError
-pub fn (s: Store<D>).stats() Stats
-pub fn (s: own Store<D>).close(io)                                    // publishes promotions if the lock is free
+pub const FORMAT_VERSION: u32 = 1
+pub const KEY_LEN: usize = 32
+pub const MISS: u32 = 0xffffffff
+pub const MAX_VALUE: u32 = 1048575
+pub type Options = core::Options              // { pub budget: u64 = 256 MiB, pub lock_timeout: std::Duration = 1s, pub sync_seal: bool = false }
+pub fn (o: Options).valid() bool              // budget in 1 MiB–64 GiB, lock_timeout ≥ 0
+pub type Stats = core::Stats                  // the fields of KstashStats (§14)
+pub type ArgumentError = core::ArgumentError  // { BadLengths }
+pub type PutError = core::PutError            // { BadArguments, Busy, Io { cause: std::IoError } }
+pub enum OpenError { BadPath, BadOptions, Io { cause: std::IoError } }
+pub struct Store                              // no public fields
+pub fn Store.open(path: String, opts: Options, io) Store!OpenError
+pub fn (s: mut Store)->get_many(keys: []u8, out: mut []u8, lens: mut []u32, io) usize!ArgumentError
+pub fn (s: mut Store)->put_many(keys: []u8, values: []u8, lens: []u32, io) !PutError
+pub fn (s: Store).stats() Stats
+pub fn (s: own Store).close(io)               // publishes promotions if the lock is free
 ```
+
+Dropping a `Store` without `close` releases its files but publishes nothing: its pending promotions (§6) are lost.
+
+`Store` holds the core's `Store<OsDisk>`; the core is generic over the disk (§15), so tests run the same code over `FsDisk` and simulated disks. Its `Store<D>.open(disk: own D, opts, io) Store<D>!core::OpenError` takes an opened disk; every other method has the signature above and `Store` forwards to it.
 
 `get_many` packs values in key order into `out`, sets `lens[i]` to the length or `MISS`, and returns how many keys it answered; it stops before a key whose candidate slot's `len` doesn't fit what's left of `out`. `out.len() ≥ MAX_VALUE` guarantees progress. Bytes of `out` past the packed values are unspecified (a candidate that failed to verify may have been read there).
 
-- `open` fails on no I/O: a missing or unreadable store reads as empty (10.1). I/O and permission errors at open come from the disk's constructor (creating `v1/`).
+- `open` refuses an empty path or one holding a NUL byte (`BadPath`), and options failing `opts.valid()`: a budget outside 1 MiB–64 GiB or a negative `lock_timeout` (`BadOptions`). Both are checked before anything is created. Then the disk creates missing directories (§2); its error is `Io`. Beyond that, `open` fails on no I/O: a missing or unreadable store reads as empty (10.1).
 - `put_many`: `lens.len()` = the number of keys and `Σ lens = values.len()`, else `BadArguments`. `get_many`: `lens.len()` ≥ the number of keys, else `BadLengths`. Keys: a multiple of 32 bytes in both.
 - Stats count a roll, rebuild or wipe once its manifest is written, even if a later step of it fails.
 
 ## 14. C API
 
-`kstash.h` as `kova build` writes it from the root module's `export fn`s, comments aside (library `libkstash`, prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the header has no `io` parameter: C's call gets the real one.
+`kstash.h` as `kova build` writes it from the root module's `export fn`s, comments aside (library `libkstash`, prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the header has no `io` parameter: C's call gets the real one. The exports wrap the Kova API (§13); beyond refusing unknown flags, they only translate: `KstashOptions` to `Options`, `Stats` to `KstashStats`, errors to status codes; `Kstash` is a handle holding a `Store`.
 
 ```c
 #define KSTASH_FORMAT_VERSION UINT32_C(1)
@@ -354,7 +364,7 @@ void kstash_close(Kstash *s); /* s may be NULL */
 
 Open once per build and batch the keys. Use one thread at a time per handle. After `fork`, open a new handle in the child (§12). A failed open or put need not fail the build: compute the missing values as usual.
 
-- `open` takes a nonempty path without NUL bytes (any other bytes, not only UTF-8). Unknown flags, bad budgets and bad paths give `KSTASH_ERR_ARG`, checked before anything is created. It sets `*status` to `KSTASH_OK` on success, or to the error on failure (returning NULL). For both `open` and `put_many`, `NoSpace` → `KSTASH_ERR_NOSPACE`, `PermissionDenied` → `KSTASH_ERR_PERM`, other I/O → `KSTASH_ERR_IO`.
+- `open` takes a nonempty path without NUL bytes (any other bytes, not only UTF-8). Unknown flags, bad budgets and bad paths (`BadPath`, `BadOptions`) give `KSTASH_ERR_ARG`, checked before anything is created. It sets `*status` to `KSTASH_OK` on success, or to the error on failure (returning NULL). For both `open` and `put_many`, `NoSpace` → `KSTASH_ERR_NOSPACE`, `PermissionDenied` → `KSTASH_ERR_PERM`, other I/O → `KSTASH_ERR_IO`.
 - `open` creates missing directories (§2). Zero options select a 256 MiB budget, a 1 s writer timeout and no flags. `KSTASH_SYNC_SEAL` syncs segments when sealed, not on every put (§11).
 - Both batch calls take concatenated 32-byte keys. Lengths count bytes except `lens_len`, which counts `uint32_t` elements. Invalid lengths give `KSTASH_ERR_ARG`.
 - `get_many` returns the number of keys answered (§13) or `KSTASH_ERR_ARG`. The count includes misses. Supply at least one `lens` element per key. Only the answered prefix is valid: `lens[i]` is `KSTASH_MISS` or a byte length (zero is a hit). Hits are copied into `out` in key order without gaps. Ignore bytes past the sum of the hit lengths. Retry the unanswered suffix with a fresh buffer; `KSTASH_MAX_VALUE` bytes guarantee progress.
@@ -371,14 +381,14 @@ Open once per build and batch the keys. Use one thread at a time per handle. Aft
 ```
 kova.toml             name = "kstash"
 c.h                   open/fstat/mmap/munmap/close for read-only mappings
-src/                  root module: the C exports (§14) over Store<OsDisk>, export consts and structs
+src/                  root module, the public API: Store over core::Store<OsDisk> (§13) and the C exports that wrap it (§14)
 src/core/             Disk interface, formats + checksum, index, Store<D: Disk>: get, put, roll, evict, promote,
                       rebuild, wipe; no C, no OS calls
 src/fsdisk/           FsDisk: Disk over std::fs (tests in testing::World; any platform)
 src/osdisk/           OsDisk: FsDisk for writes, directory, lock and sync; mmap reads through c.h
 src/sim/              test files only: PowerLossDisk, actor programs, the model-based simulation (§16)
 cmd/kstash.c          C tool: list version directories and their sizes, remove a retired version
-examples/             C example and Zig binding over kstash.h; test.sh checks both
+examples/             C example, Kova example package (path dependency on the root) and Zig binding; test.sh checks all three
 tests/                real-OS suites (§16.5): `real_os.py` runs them; `driver.c`, one store process over the C API
 tests/power_loss/     Linux dm-log-writes replay (§16.7), same driver
 bench/                build-cache benchmark harness with a kstash backend
@@ -433,7 +443,7 @@ From the repository root after the [release build](README.md#build-from-source):
 tools/kova test
 tools/kova test --release
 bench/smoke.sh            # static and shared C libraries
-examples/test.sh          # C and Zig 0.17, including cross-language reads
+examples/test.sh          # C, Kova and Zig 0.17, including cross-language reads
 tests/tool.py             # Python 3
 tests/real_os.py          # crash, corruption, race and fill suites
 ```

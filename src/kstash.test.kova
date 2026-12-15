@@ -1,0 +1,101 @@
+import std
+import std::fs
+import std::testing
+import kstash::core
+
+// The open's error, or null if it opened (the store is closed again).
+fn open_error(path: String, opts: Options, io: std::Io) ?OpenError {
+    let s: Store!OpenError = Store.open(path, opts, io)
+    if s.error != null {
+        return s.error
+    }
+    (own s).close(io)
+    return null
+}
+
+test "open refuses a bad path or options before it creates anything" (io: std::Io) {
+    let base: String = try fs::mkdtemp(io)
+    let path: String = "${base}/store"
+    testing::expect(open_error("", Options{ .. }, io) == OpenError.BadPath)
+    testing::expect(open_error("${path}\0x", Options{ .. }, io) == OpenError.BadPath)
+    for budget in [core::MIN_BUDGET - 1, core::MAX_BUDGET + 1, 0] {
+        testing::expect(open_error(path, Options{ budget: budget, .. }, io) == OpenError.BadOptions)
+    }
+    testing::expect(open_error(path, Options{ lock_timeout: -1ms, .. }, io) == OpenError.BadOptions)
+    testing::expect(try fs::stat(path, io) == null)
+    // The bounds themselves and a zero timeout are fine.
+    testing::expect(open_error(path, Options{ budget: core::MIN_BUDGET, .. }, io) == null)
+    testing::expect(
+        open_error(path, Options{ budget: core::MAX_BUDGET, lock_timeout: 0s, .. }, io) == null,
+    )
+    try fs::remove_tree(base, io)
+}
+
+test "open reports the disk's error creating the directory" (io: std::Io) {
+    let base: String = try fs::mkdtemp(io)
+    try fs::FileWriter.open("${base}/file", fs::IfExists.Truncate, io)
+    let err: ?OpenError = open_error("${base}/file/store", Options{ .. }, io)
+    match err {
+        OpenError.Io => {}
+        null, _ => panic("opened under a file: ${err}")
+    }
+    try fs::remove_tree(base, io)
+}
+
+fn c_options(budget: u64, lock_timeout_ms: u32, flags: u32) KstashOptions {
+    return KstashOptions{ budget: budget, lock_timeout_ms: lock_timeout_ms, flags: flags }
+}
+
+// kstash_open's status; a handle comes back exactly when it is OK (and is closed again).
+fn c_open(path: String, opts: KstashOptions, io: std::Io) i32 {
+    var status: i32 = 1
+    let s: ?Kstash = kstash_open(path, opts, mut status, io)
+    testing::expect((s != null) == (status == KSTASH_OK))
+    kstash_close(own s, io)
+    return status
+}
+
+test "kstash_open refuses unknown flags and bad options before it creates anything" (io: std::Io) {
+    let base: String = try fs::mkdtemp(io)
+    let path: String = "${base}/store"
+    testing::expect(c_open("", c_options(0, 0, 0), io) == KSTASH_ERR_ARG)
+    testing::expect(c_open(path, c_options(0, 0, 2), io) == KSTASH_ERR_ARG)
+    testing::expect(c_open(path, c_options(core::MIN_BUDGET - 1, 0, 0), io) == KSTASH_ERR_ARG)
+    testing::expect(c_open(path, c_options(core::MAX_BUDGET + 1, 0, 0), io) == KSTASH_ERR_ARG)
+    testing::expect(try fs::stat(path, io) == null)
+    try fs::FileWriter.open("${base}/file", fs::IfExists.Truncate, io)
+    testing::expect(c_open("${base}/file/store", c_options(0, 0, 0), io) == KSTASH_ERR_IO)
+    // Zeros select the defaults; the one known flag and the longest timeout are fine.
+    testing::expect(c_open(path, c_options(0, 0, 0), io) == KSTASH_OK)
+    let max: KstashOptions = c_options(core::MAX_BUDGET, 0xffffffff, KSTASH_SYNC_SEAL)
+    testing::expect(c_open(path, max, io) == KSTASH_OK)
+    kstash_close(null, io)
+    try fs::remove_tree(base, io)
+}
+
+test "a put reads back after close and reopen" (io: std::Io) {
+    let base: String = try fs::mkdtemp(io)
+    let path: String = "${base}/store"
+    var keys = List<u8>.filled(2 * KEY_LEN, 1)
+    keys[KEY_LEN] = 2
+    var s = try Store.open(path, Options{ .. }, io)
+    testing::expect(s->put_many(keys, "abc", [3], io).error == PutError.BadArguments)
+    try s->put_many(keys, "abc", [3, 0], io)
+    testing::expect(s.stats().written == 2)
+    (own s).close(io)
+    var again = try Store.open(path, Options{ .. }, io)
+    var out = List<u8>.filled(usize(MAX_VALUE), 0)
+    var lens: [2]u32 = [MISS, MISS]
+    testing::expect(
+        again->get_many(keys[1..], mut out, mut lens, io).error == ArgumentError.BadLengths,
+    )
+    testing::expect(try again->get_many(keys, mut out, mut lens, io) == 2)
+    testing::expect(lens == [3, 0])
+    testing::expect(out[0..<3] == "abc".bytes())
+    keys[0] = 3
+    testing::expect(try again->get_many(keys[0..<KEY_LEN], mut out, mut lens, io) == 1)
+    testing::expect(lens[0] == MISS)
+    testing::expect(again.stats().hits == 2 && again.stats().misses == 1)
+    (own again).close(io)
+    try fs::remove_tree(base, io)
+}

@@ -30,6 +30,11 @@ pub struct Options {
     pub sync_seal: bool = false,
 }
 
+// A budget from MIN_BUDGET to MAX_BUDGET and a lock timeout not below zero.
+pub fn (o: Options).valid() bool {
+    return o.budget >= MIN_BUDGET && o.budget <= MAX_BUDGET && o.lock_timeout >= 0s
+}
+
 pub enum OpenError implements std::Error, std::Equality {
     BadOptions,
 }
@@ -147,7 +152,7 @@ const NO_MANIFEST: Manifest = Manifest{
 // Opens a store over `disk`. Writes nothing; a missing or unreadable store reads as empty until a
 // writer creates or repairs it.
 pub fn Store<D>.open(disk: own D, opts: Options, io: std::Io) Store<D>!OpenError {
-    if opts.budget < MIN_BUDGET || opts.budget > MAX_BUDGET || opts.lock_timeout < 0s {
+    if !opts.valid() {
         return OpenError.BadOptions
     }
     var s = Store<D>{

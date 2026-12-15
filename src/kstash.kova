@@ -1,11 +1,99 @@
 // kstash: an embedded key-value store for derived-data caches shared by many short-lived processes.
+// Two public APIs over one core: the Kova API below (`DESIGN.md` §13) and the C exports that wrap it
+// (§14).
 
 import std
 import kstash::core
 import kstash::osdisk
 
+// ---- Kova API ----
+
 // The on-disk format version this library reads and writes (`DESIGN.md` §3).
 pub const FORMAT_VERSION: u32 = core::VERSION
+// Bytes per key: keys are a flat run of 32-byte hashes.
+pub const KEY_LEN: usize = core::KEY_LEN
+// `lens[i]` of a key that missed.
+pub const MISS: u32 = core::MISS
+// The largest value; an `out` of this many bytes guarantees `get_many` progress.
+pub const MAX_VALUE: u32 = core::MAX_VALUE
+
+// Defaults: a 256 MiB budget (1 MiB to 64 GiB), a 1 s writer lock timeout (not negative), no sync
+// on seal (`DESIGN.md` §11). `valid()` checks the ranges.
+pub type Options = core::Options
+
+pub type Stats = core::Stats
+
+pub type ArgumentError = core::ArgumentError
+
+pub type PutError = core::PutError
+
+pub enum OpenError implements std::Error, std::Equality {
+    // Empty or holding a NUL byte.
+    BadPath,
+    // The budget or the lock timeout is out of range.
+    BadOptions,
+    // Creating the store's directories failed.
+    Io {
+        cause: std::IoError,
+    },
+}
+
+// A store handle. One thread at a time; it may move between threads.
+pub struct Store {
+    inner: core::Store<osdisk::OsDisk>,
+}
+
+// Opens or creates the store at `path`. Arguments are checked before anything is created.
+pub fn Store.open(path: String, opts: Options, io: std::Io) Store!OpenError {
+    if path == "" || path.contains("\0") {
+        return OpenError.BadPath
+    }
+    if !opts.valid() {
+        return OpenError.BadOptions
+    }
+    let disk: osdisk::OsDisk!std::IoError = osdisk::OsDisk.open(path, io)
+    if disk.error != null {
+        return OpenError.Io{ cause: disk.error }
+    }
+    let store: core::Store<osdisk::OsDisk>!core::OpenError = core::Store<osdisk::OsDisk>.open(
+        own disk,
+        opts,
+        io,
+    )
+    if store.error != null {
+        return OpenError.BadOptions  // checked above already
+    }
+    return Store{ inner: own store }
+}
+
+// Packs the values of `keys` into `out` in key order; `lens[i]` is the length or MISS. Returns how
+// many keys it answered: retry the rest with a fresh `out`.
+pub fn (s: mut Store)->get_many(
+    keys: []u8,
+    out: mut []u8,
+    lens: mut []u32,
+    io: std::Io,
+) usize!ArgumentError {
+    return try s.inner->get_many(keys, mut out, mut lens, io)
+}
+
+// One length per key, values packed in key order. Best effort: the stats count each item's outcome.
+pub fn (s: mut Store)->put_many(keys: []u8, values: []u8, lens: []u32, io: std::Io) !PutError {
+    try s.inner->put_many(keys, values, lens, io)
+}
+
+// Cumulative counters for this handle.
+pub fn (s: Store).stats() Stats {
+    return s.inner.stats()
+}
+
+// Publishes pending promotions if the writer lock is free at once, then releases every file.
+pub fn (s: own Store).close(io: std::Io) {
+    (own s.inner).close(io)
+}
+
+// ---- C API: thin wrappers over the Kova API ----
+
 export const KSTASH_FORMAT_VERSION: u32 = FORMAT_VERSION
 
 export const KSTASH_OK: i32 = 0
@@ -14,12 +102,12 @@ export const KSTASH_ERR_IO: i32 = -2
 export const KSTASH_ERR_NOSPACE: i32 = -3
 export const KSTASH_ERR_PERM: i32 = -4
 export const KSTASH_ERR_BUSY: i32 = -5
-export const KSTASH_MISS: u32 = core::MISS
-export const KSTASH_MAX_VALUE: u32 = core::MAX_VALUE
+export const KSTASH_MISS: u32 = MISS
+export const KSTASH_MAX_VALUE: u32 = MAX_VALUE
 export const KSTASH_SYNC_SEAL: u32 = 1
 
 struct Kstash {
-    store: core::Store<osdisk::OsDisk>,
+    store: Store,
 }
 
 // Zero selects the default: 256 MiB (range 1 MiB to 64 GiB), 1000 ms, no flags.
@@ -59,35 +147,28 @@ fn error_code(cause: std::IoError) i32 {
 // Opens or creates a store. One thread at a time per handle. On failure returns NULL and sets status.
 export fn kstash_open(path: String, opts: KstashOptions, status: mut i32, io: std::Io) ?Kstash {
     status.* = KSTASH_ERR_ARG
-    if path == "" || path.contains("\0") || (opts.flags & ~KSTASH_SYNC_SEAL) != 0 {
+    if (opts.flags & ~KSTASH_SYNC_SEAL) != 0 {
         return null
     }
-    // Checked before the disk creates any directory: a refused open leaves no trace.
-    if opts.budget != 0 && (opts.budget < core::MIN_BUDGET || opts.budget > core::MAX_BUDGET) {
-        return null
-    }
-    var options = core::Options{ sync_seal: opts.flags == KSTASH_SYNC_SEAL, .. }
+    var options = Options{ sync_seal: opts.flags == KSTASH_SYNC_SEAL, .. }
     if opts.budget != 0 {
         options.budget = opts.budget
     }
     if opts.lock_timeout_ms != 0 {
         options.lock_timeout = i64(opts.lock_timeout_ms) * 1ms
     }
-    let disk: osdisk::OsDisk!std::IoError = osdisk::OsDisk.open(path, io)
-    if disk.error != null {
-        status.* = error_code(disk.error)
-        return null
+    let store: Store!OpenError = Store.open(path, options, io)
+    match store.error {
+        null => {
+            status.* = KSTASH_OK
+            return Kstash{ store: own store }
+        }
+        OpenError.BadPath, OpenError.BadOptions => return null
+        OpenError.Io => {
+            status.* = error_code(store.error.cause)
+            return null
+        }
     }
-    let store: core::Store<osdisk::OsDisk>!core::OpenError = core::Store<osdisk::OsDisk>.open(
-        own disk,
-        options,
-        io,
-    )
-    if store.error != null {
-        return null
-    }
-    status.* = KSTASH_OK
-    return Kstash{ store: own store }
 }
 
 // Returns keys answered or KSTASH_ERR_ARG. One lens entry per 32-byte key: byte length or KSTASH_MISS.
@@ -99,7 +180,7 @@ export fn kstash_get_many(
     lens: mut []u32,
     io: std::Io,
 ) i64 {
-    let n: usize!core::ArgumentError = s.store->get_many(keys, mut out, mut lens, io)
+    let n: usize!ArgumentError = s.store->get_many(keys, mut out, mut lens, io)
     if n.error != null {
         return i64(KSTASH_ERR_ARG)
     }
@@ -108,20 +189,18 @@ export fn kstash_get_many(
 
 // One length per 32-byte key, values packed in key order. Best effort; see stats for per-item outcomes.
 export fn kstash_put_many(s: mut Kstash, keys: []u8, values: []u8, lens: []u32, io: std::Io) i32 {
-    let result: !core::PutError = s.store->put_many(keys, values, lens, io)
-    if result.error == null {
-        return KSTASH_OK
-    }
+    let result: !PutError = s.store->put_many(keys, values, lens, io)
     match result.error {
-        core::PutError.BadArguments => return KSTASH_ERR_ARG
-        core::PutError.Busy => return KSTASH_ERR_BUSY
-        core::PutError.Io => return error_code(result.error.cause)
+        null => return KSTASH_OK
+        PutError.BadArguments => return KSTASH_ERR_ARG
+        PutError.Busy => return KSTASH_ERR_BUSY
+        PutError.Io => return error_code(result.error.cause)
     }
 }
 
 // Cumulative counters for this handle.
 export fn kstash_stats(s: Kstash, out: mut KstashStats, _: std::Io) {
-    let c: core::Stats = s.store.stats()
+    let c: Stats = s.store.stats()
     out.* = KstashStats{
         gets: c.gets,
         hits: c.hits,
