@@ -1,0 +1,286 @@
+# Releases kstash when a tag vX.Y.Z on main is pushed. The version is the tag less its `v` and must equal
+# kova.toml's. Each platform builds its archive with the Kova commit pinned in kova-commit (built and cached as in
+# ci.yml, sharing its cache): kstash-<version>-<platform>.tar.gz unpacks to kstash-<version>-<platform>/ with
+# kstash.h, libkstash.a, the shared library, the kstash CLI and LICENSE. A fresh runner of the same platform,
+# without Kova, checks it: the C example in both link modes, the CLI and the oldest glibc or macOS it needs. Only when all
+# three pass does the publish job make the GitHub release with the archives and SHA256SUMS.
+#
+# Run by hand on a branch, it is a dry run with kova.toml's version: everything up to the release itself, whose
+# notes, sums and sizes go to the run's summary. Run by hand on a tag with `publish` ticked, it publishes that tag,
+# for when its first run failed.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish the release (only when run on a vX.Y.Z tag; otherwise a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # for origin/main
+          persist-credentials: false
+
+      - id: version
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import os, re, sys, tomllib
+          with open('kova.toml', 'rb') as f:
+              declared = tomllib.load(f).get('version')
+          if os.environ['GITHUB_REF_TYPE'] == 'tag':
+              tag = os.environ['GITHUB_REF_NAME']
+              if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+                  sys.exit(f'tag {tag} is not vX.Y.Z')
+              version = tag[1:]
+              if declared not in (None, version):
+                  sys.exit(f"tag {tag}, but kova.toml's version is {declared}")
+          elif declared is None:
+              sys.exit('kova.toml has no version for a dry run')
+          else:
+              version = declared
+          print(f'version={version}')
+          EOF
+
+      - name: The tag is on main
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+  build:
+    needs: version
+    strategy: &platforms
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120  # a cache miss builds Kova
+    env:
+      NAME: kstash-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: pin
+        run: echo "commit=$(cat kova-commit)" >> "$GITHUB_OUTPUT"
+
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kova
+          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
+
+      # On a cache miss only: Kova's sources and its pinned Zig, to build it.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kovalang-org/kova
+          ref: ${{ steps.pin.outputs.commit }}
+          path: kova-src
+          persist-credentials: false
+
+      - name: Build Kova
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 kova-src/tools/gate/workflow.py zig "$RUNNER_TEMP/toolchains"
+          python3 kova-src/tools/release/archive.py --out "$RUNNER_TEMP/dist" ${{ matrix.platform }}
+          tar xzf "$RUNNER_TEMP/dist/kova-${{ matrix.platform }}.tar.gz" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/kova-${{ matrix.platform }}" "$RUNNER_TEMP/kova"
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kova
+          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
+
+      - name: Kova, the pinned commit
+        run: |
+          echo "KOVA=$RUNNER_TEMP/kova/kova" >> "$GITHUB_ENV"
+          mkdir dist
+          "$RUNNER_TEMP/kova/kova" version | tee dist/kova-version
+          grep -qF "(commit $(cut -c1-12 kova-commit))" dist/kova-version
+
+      - run: tools/kova build --release
+      - name: CLI
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'  # the library's, not the runner's
+        run: cc -std=c11 -O2 -Ikova-out/release cmd/kstash.c -o kova-out/release/kstash
+
+      - name: Archive
+        run: |
+          lib=libkstash.so
+          if [[ $RUNNER_OS == macOS ]]; then
+            lib=libkstash.dylib
+            otool -D "kova-out/release/$lib"
+          fi
+          mkdir "$RUNNER_TEMP/$NAME"
+          cp LICENSE kova-out/release/{kstash.h,libkstash.a,"$lib",kstash} "$RUNNER_TEMP/$NAME/"
+          # tarfile, not tar: no runner uid or macOS extended attributes in the archive.
+          python3 - "$RUNNER_TEMP" "$NAME" "dist/$NAME.tar.gz" <<'EOF'
+          import sys, tarfile
+          root, name, out = sys.argv[1:]
+          def owner(info):
+              info.uid = info.gid = 0
+              info.uname = info.gname = ''
+              return info
+          with tarfile.open(out, 'w:gz') as tar:
+              tar.add(f'{root}/{name}', arcname=name, filter=owner)
+          EOF
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true  # a rerun of the job replaces it
+
+  check:
+    needs: [version, build]
+    strategy: *platforms
+    name: check ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      NAME: kstash-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: examples/c
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: ${{ runner.temp }}/dist
+
+      - name: Unpack, with exactly the expected files
+        run: |
+          lib=libkstash.so
+          [[ $RUNNER_OS == macOS ]] && lib=libkstash.dylib
+          # Not inside <(…): macOS runners have bash 3.2, which brace-expands that into several arguments.
+          printf '%s\n' "$NAME" "$NAME"/{LICENSE,kstash,kstash.h,libkstash.a,"$lib"} | sort > expected
+          tar tzf "$RUNNER_TEMP/dist/$NAME.tar.gz" | sed 's:/$::' | sort | diff expected -
+          tar xzf "$RUNNER_TEMP/dist/$NAME.tar.gz" -C "$RUNNER_TEMP"
+          echo "D=$RUNNER_TEMP/$NAME" >> "$GITHUB_ENV"
+          echo "LIB=$lib" >> "$GITHUB_ENV"
+
+      # Each link mode makes a store and reopens the other's; the second run on a store hits both entries. The
+      # shared link is the release notes' command: -lkstash picks the shared library, found at run time through the
+      # rpath (the .so has no soname; the .dylib's install name is @rpath/libkstash.dylib).
+      - name: The C example, static and shared
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I"$D" examples/c/main.c "$D/libkstash.a" -lm -o "$RUNNER_TEMP/static"
+          cc -std=c11 -Wall -Wextra -Werror -I"$D" examples/c/main.c -L"$D" -lkstash -Wl,-rpath,"$D" \
+            -o "$RUNNER_TEMP/shared"
+          s=$RUNNER_TEMP/store
+          "$RUNNER_TEMP/static" "$s/a" | grep -Fx 'hits=0 misses=2'
+          "$RUNNER_TEMP/shared" "$s/a" | grep -Fx 'hits=2 misses=0'
+          "$RUNNER_TEMP/shared" "$s/b" | grep -Fx 'hits=0 misses=2'
+          "$RUNNER_TEMP/static" "$s/b" | grep -Fx 'hits=2 misses=0'
+
+      - name: CLI
+        run: |
+          code=0
+          "$D/kstash" 2> usage || code=$?
+          if [[ $code != 2 ]] || ! grep -q 'usage: kstash list PATH' usage; then cat usage; exit 1; fi
+          "$D/kstash" list "$RUNNER_TEMP/store/a" | tee listing
+          grep -Eqx 'v[0-9]+ current segments=[0-9]+ indexes=[0-9]+ bytes=[1-9][0-9]* foreign=0' listing
+
+      - name: Linux, glibc 2.34 or later is enough
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T "$D/$LIB" "$D/kstash" | grep -o 'GLIBC_[0-9][0-9.]*' | cut -c7- | sort -uV | tail -1)
+          echo "highest glibc version needed: $need"
+          [[ $(printf '%s\n' "$need" 2.34 | sort -V | tail -1) == 2.34 ]]
+
+      - name: macOS, 15.0 or later is enough
+        if: runner.os == 'macOS'
+        run: |
+          need=$(otool -l "$D/$LIB" "$D/kstash" | awk '$1 == "minos" { print $2 }' | sort -uV | tail -1)
+          echo "highest macOS version needed: $need"
+          [[ $(printf '%s\n' "$need" 15.0 | sort -V | tail -1) == 15.0 ]]
+
+  publish:
+    needs: [version, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist  # dist/archive-<platform>/: its archive and the kova version that built it
+
+      - name: SHA256SUMS and notes
+        run: |
+          kova=$(sort -u dist/archive-*/kova-version)
+          [[ $kova != *$'\n'* ]] || { echo "archives built by different kovas: $kova"; exit 1; }
+          mv dist/archive-*/kstash-*.tar.gz .
+          sha256sum kstash-*.tar.gz > SHA256SUMS
+          url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          sed -e "s|@VERSION@|$VERSION|g" -e "s|@KOVA@|$kova|g" -e "s|@URL@|$url|g" > notes.md <<'EOF'
+          The kstash C library and CLI, built with `@KOVA@`. Using them needs no Kova.
+
+          Each `kstash-@VERSION@-<platform>.tar.gz` (`linux-x86_64`, `linux-arm64`, `macos-arm64`) unpacks to `kstash-@VERSION@-<platform>/` with `kstash.h`, `libkstash.a`, `libkstash.so` (Linux) or `libkstash.dylib` (macOS), the `kstash` CLI and `LICENSE`. They need glibc 2.34 or later on Linux, macOS 15.0 or later on macOS.
+
+          ```sh
+          p=linux-x86_64  # or linux-arm64, macos-arm64
+          curl -fsSLO @URL@/releases/download/v@VERSION@/kstash-@VERSION@-$p.tar.gz
+          curl -fsSLO @URL@/releases/download/v@VERSION@/SHA256SUMS
+          sha256sum --ignore-missing -c SHA256SUMS  # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+          tar xzf kstash-@VERSION@-$p.tar.gz
+          d=$PWD/kstash-@VERSION@-$p
+          cc -std=c11 -I"$d" main.c "$d/libkstash.a" -lm -o app
+          # or the shared library, found at run time through the rpath:
+          cc -std=c11 -I"$d" main.c -L"$d" -lkstash -Wl,-rpath,"$d" -o app
+          ```
+
+          Kova packages depend on this repository at tag `v@VERSION@` instead: see the [README](@URL@#use-from-kova).
+          EOF
+          {
+            echo '## Archives'
+            echo '```'
+            ls -l kstash-*.tar.gz
+            echo
+            cat SHA256SUMS
+            echo '```'
+            echo '## Notes'
+            cat notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" kstash-*.tar.gz SHA256SUMS -R "$GITHUB_REPOSITORY" \
+            --verify-tag --title "kstash $VERSION" --notes-file notes.md
