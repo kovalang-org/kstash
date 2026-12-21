@@ -1102,7 +1102,7 @@ fn (s: mut Store<D>)->write_slots(slots: own SlotBatch, fresh: bool, io: std::Io
 }
 
 // Above the budget cap, rebuild immediately. Otherwise sample occupancy (§5): grow a small
-// starter table at half full, others at 3/4. At the cap we can only free dead slots.
+// table at half full, others at 3/4. At the cap we can only free dead slots.
 fn (s: mut Store<D>)->rebuild_due(seed: u64, io: std::Io) bool!std::IoError {
     let index: ?File = s.w_index
     if index == null {
@@ -1309,9 +1309,10 @@ fn (s: mut Store<D>)->rebuild(m: Manifest, from_segments: bool, io: std::Io) !st
     let cap: u32 = max_log2_slots(m.budget)
     var b = Rebuild{ limit: index_bytes(cap) / SLOT_LEN, .. }
     try s->collect(mut b, from_segments, io)
-    // Leave room for the next cold batch. Ignore a one-step shrink unless the budget
-    // requires it: the extra segments it admits can trigger growth right back (§5).
-    var log2: u32 = math::max(initial_log2_slots(m.budget), log2_slots_for(b.entries, m.budget))
+    // Leave at least an empty store's room for the next cold batch. Ignore a one-step
+    // shrink unless required: the extra segments it admits can trigger growth right back (§5).
+    let floor: u32 = creation_log2_slots(0, m.budget)
+    var log2: u32 = math::max(floor, log2_slots_for(b.entries, m.budget))
     if log2 + 1 == m.log2_slots && m.log2_slots <= cap {
         log2 = m.log2_slots
     }

@@ -748,13 +748,15 @@ test "a roll sweeps orphans and leaves names that aren't kstash's (I11)" (sim: t
     testing::expect(s.disk.list_text() == want)
 }
 
-test "a starter index grows to the rebuild floor before the usual threshold" (sim: testing::World) {
+test "a half-full starter index doubles instead of jumping to the budget size" (
+    sim: testing::World,
+) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(128 * SMALL_BUDGET, io)
     try put_range(mut s, 0, 20000, 8, io)
     testing::expect(s.m.log2_slots == 16 && s.stats().rebuilds == 0)
     try put_range(mut s, 20000, 40000, 8, io)
-    testing::expect(s.m.log2_slots == 18 && s.stats().rebuilds == 1 && s.stats().rolls == 0)
+    testing::expect(s.m.log2_slots == 17 && s.stats().rebuilds == 1 && s.stats().rolls == 0)
     testing::expect(hits(mut s, 0, 40000, 8, io) == 40000)
     // Rebuild switched manifests before the first roll. Only the replacement needs a sync, once.
     try put_range(mut s, 40000, 40002, MAX_VALUE, io)
@@ -762,6 +764,25 @@ test "a starter index grows to the rebuild floor before the usual threshold" (si
     testing::expect(s.disk.count_ops(Call.Sync, "index.1") == 0)
     testing::expect(s.disk.count_ops(Call.Sync, "index.2") == 1)
     s.disk.check_log()
+}
+
+test "a sparse 32 MiB index stays usable and shrinks only on rebuild" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var s: Store<MemDisk> = open_store(1024 * SMALL_BUDGET, io)
+    // Reserve for a large batch to reproduce a budget-sized v1 index with few live keys.
+    testing::expect(try s.disk->lock_writer(0s, io))
+    try s->writer_refresh(500000, io)
+    s->close_index_write(io)
+    s.disk->unlock_writer(io)
+    try put_range(mut s, 0, 35157, 8, io)
+    s->close_index(io)
+    try put_one(mut s, 35157, 8, io)
+    testing::expect(manifest_of(s).log2_slots == 21 && s.stats().rebuilds == 0)
+    testing::expect(hits(mut s, 0, 35158, 8, io) == 35158)
+    s.disk->drop_file(Name.Index{ id: s.m.index_id })
+    try put_one(mut s, 35158, 8, io)
+    testing::expect(manifest_of(s).log2_slots == 17 && s.stats().rebuilds == 1)
+    testing::expect(hits(mut s, 0, 35159, 8, io) == 35159)
 }
 
 test "starter occupancy must exceed half the sample" (sim: testing::World) {
@@ -898,7 +919,7 @@ test "a rebuild from the segments keeps the newest records, at most what the lar
 
 test "a small put after a garbage index leaves room for the next batch" (sim: testing::World) {
     let io: std::Io = sim.io()
-    var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
+    var s: Store<MemDisk> = open_store(1024 * SMALL_BUDGET, io)
     try put_one(mut s, 0, 8, io)
     let first: u32 = manifest_of(s).log2_slots
     fill_index(mut s, u64.MAX, u64.MAX)

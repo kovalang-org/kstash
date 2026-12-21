@@ -457,7 +457,45 @@ def corrupt(t, tmp):
 
 # ---- race: 3 writers, 4 readers that never reopen, 4 that do, an edit-build loop; fill past budget ----
 
+def growth(t, tmp):
+    # Racing readers may miss but must verify every hit. No evictions or lost
+    # records here: after each completed repair or growth all keys must hit.
+    store, mib = f'{tmp}/growth', 1024
+
+    def index():
+        return f'{store}/v1/index.{manifest(store)["index_id"]}'
+
+    def check(n, bits):
+        t.require(os.stat(index()).st_size == ((1 << bits) + 128) * 16, f'wrong index size at {n}')
+        _, st = run(t, store, mib, 'scan', 0, n)
+        t.require(st.get('hits') == n, f'missing keys after growth at {n}')
+
+    # Force scans on either side of the 2.5 × live entries rounding boundary.
+    run(t, store, mib, 'put', 0, 26214)
+    os.unlink(index())
+    run(t, store, mib, 'put', 26214, 1)
+    check(26215, 16)
+    os.unlink(index())
+    # Interrupt the next repair while writing its replacement, after grow (G)
+    # but before sync. The retry must replace this unreferenced partial index.
+    how, st = run(t, store, mib, 'put', 26215, 1, kill_at=128)
+    t.require(how == 'killed' and 'G' in st['points'] and st['points'].endswith('W'),
+              'missed kill during index growth')
+    run(t, store, mib, 'scan', 0, 26215)
+    run(t, store, mib, 'put', 26215, 1)
+    check(26216, 17)
+
+    readers = [Proc(t, store, mib, mode, 0, 72000, reader=True) for mode in ('reader', 'reopen')]
+    run(t, store, mib, 'put', 26216, 72000 - 26216)
+    for r in readers:
+        r.wait()
+        t.require(r.stats.get('hits'), 'reader saw no hits during growth')
+    check(72000, 18)
+    shutil.rmtree(store)
+
+
 def race(t, tmp, secs=20):
+    growth(t, tmp)
     for mib in (2, 16):  # S = 64 KiB, 512 KiB: many gens, evictions, rebuilds
         store, stop = f'{tmp}/race-{mib}', threading.Event()
         run(t, store, mib, 'put', 0, 2048)
