@@ -326,7 +326,7 @@ Dropping a `Store` without `close` releases its files but publishes nothing: its
 
 ## 14. C API
 
-`kstash.h` as `kova build` writes it from the root module's `export fn`s, comments aside (library `libkstash`, prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the header has no `io` parameter: C's call gets the real one. The exports wrap the Kova API (§13); beyond refusing unknown flags, they only translate: `KstashOptions` to `Options`, `Stats` to `KstashStats`, errors to status codes; `Kstash` is a handle holding a `Store`.
+`kstash.h` as `kova build` writes it from the root module's `export c fn`s, comments aside (library `libkstash`, prefix `kstash_`; the generated header includes `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`). Each export takes `io` in Kova; the header has no `io` parameter: C's call gets the real one. The exports wrap the Kova API (§13); beyond refusing unknown flags, they only translate: `KstashOptions` to `Options`, `Stats` to `KstashStats`, errors to status codes; `Kstash` is a handle holding a `Store`.
 
 ```c
 #define KSTASH_FORMAT_VERSION UINT32_C(1)
@@ -448,14 +448,14 @@ tests/tool.py             # Python 3
 tests/real_os.py          # crash, corruption, race and fill suites
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of these, plus `tools/kova check` with a format diff, on Linux x86-64, Linux arm64 and macOS arm64 for every push to `main` and every pull request. It builds Kova at the commit in `kova-commit`, which is the pin: change it together with `.kova`. Hosted runners have 4 KiB pages on Linux, so Linux arm64 with 16 KiB pages and the long runs in §17 stay manual.
+CI (`.github/workflows/ci.yml`) runs all of these, plus `tools/kova check` with a format diff, on Linux x86-64, Linux arm64 and macOS arm64 for every push to `main` and every pull request. It installs the release in `kova-version`. Hosted runners have 4 KiB pages on Linux, so Linux arm64 with 16 KiB pages and the long runs in §17 stay manual.
 
 ## 17. What depends on Kova
 
 `tools/kova build --release` ([Build from source](README.md#build-from-source)) writes the matching header, archive and shared library to `kova-out/release/`.
 
 - Simulated kills (16.3): a killed child's `fs::Lock` must be free when `wait` returns, and its in-flight directory calls landed; the pinned Kova has the first.
-- C exports (14): the pinned Kova supports `io` in an `export fn` (C passes none; Kova code passes its own). Build the C library and run tests natively. For `macos-arm64` this needs Kova on Apple silicon with Apple's command-line tools. From Linux `check --target=macos-arm64` skips `osdisk` and the exports (no macOS headers).
+- C exports (§14): the pinned Kova supports `io` in an `export c fn` (C passes none; Kova code passes its own). Build the C library and run tests natively. For `macos-arm64` this needs Kova on Apple silicon with Apple's command-line tools. From Linux `check --target=macos-arm64` skips `osdisk` and the exports (no macOS headers).
 - `mix32` speed (§8): one load per little-endian word, bounds checks folded for constant indices.
 - `fs::sync_dir`: the pinned Kova has it. Both disks call it, so a directory sync needs no `c.h`; in a simulated world it only checks the path (a change there is on the disk once made), and `PowerLossDisk` gives it its meaning in simulation.
 

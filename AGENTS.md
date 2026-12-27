@@ -1,15 +1,10 @@
-<!-- ape -->
-Private docs + task board: if `ape/` exists, run `ape`, then read `ape/_FRAMEWORK.md` and `ape/PROJECT.md`; they
-add to this file, which holds the rules shared with everyone working on the code.
-<!-- /ape -->
-
 # kstash
 
 An embedded key-value store for derived-data caches (compiler outputs, shaders, bytecode) shared by many short-lived processes on one machine, with no daemon. Written in [Kova](https://github.com/kovalang-org/kova); used as a Kova package or a C library. `DESIGN.md` (format, invariants, API, layout, tests) wins over this file.
 
 ## Build and test
 
-From the repository root, always through `tools/kova` (it refuses any Kova but the commit in `kova-commit`):
+From the repository root, always through `tools/kova` (it refuses any Kova but the release in `kova-version`):
 
 - `tools/kova check`, `tools/kova test`, `tools/kova test --release`.
 - `tools/kova build --release` writes `libkstash.a`, `.so` and `kstash.h` to `kova-out/release/`.

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export KOVA_VERSION
+KOVA_VERSION=$(cat kova-version)
+[[ $KOVA_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+export KOVA_BIN_DIR=$RUNNER_TEMP/bin
+curl -qfsSL --retry 3 -o "$RUNNER_TEMP/install-kova" \
+  "https://raw.githubusercontent.com/kovalang-org/kova/v$KOVA_VERSION/install.sh"
+sh "$RUNNER_TEMP/install-kova"
+export KOVA=$KOVA_BIN_DIR/kova
+tools/kova version
+echo "KOVA=$KOVA" >> "$GITHUB_ENV"

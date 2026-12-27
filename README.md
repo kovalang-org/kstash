@@ -18,7 +18,7 @@ With 12 build processes sharing one cache, kstash's cache work per edit was ~3×
 From v0.1.0, each [release](https://github.com/kovalang-org/kstash/releases) has a `kstash-<version>-<platform>.tar.gz` archive for `linux-x86_64`, `linux-arm64` and `macos-arm64`. It unpacks to `kstash-<version>-<platform>/` with `kstash.h`, `libkstash.a`, the shared library, the `kstash` CLI and the license, and needs no Kova. Download one with the release's `SHA256SUMS`, check it and unpack it:
 
 ```sh
-v=0.1.1 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.1.2 p=linux-x86_64   # or linux-arm64, macos-arm64
 curl -fLO https://github.com/kovalang-org/kstash/releases/download/v$v/kstash-$v-$p.tar.gz
 curl -fLO https://github.com/kovalang-org/kstash/releases/download/v$v/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS   # on macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
@@ -35,10 +35,10 @@ cc -std=c11 -I"$d" main.c -L"$d" -lkstash -Wl,-rpath,"$PWD/$d" -o app   # shared
 
 ### Build from source
 
-kstash is written in [Kova](https://github.com/kovalang-org/kova). You'll need Kova 0.1.0 and a C compiler (Apple's command-line tools on macOS). Install Kova with:
+kstash is written in [Kova](https://github.com/kovalang-org/kova). You'll need Kova 0.3.0 and a C compiler (Apple's command-line tools on macOS). Install Kova with:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | KOVA_VERSION=0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.0/install.sh | KOVA_VERSION=0.3.0 sh
 ```
 
 `tools/kova` runs the `kova` on your `PATH` and refuses any other version; set `KOVA` to a `kova` executable, or link `.kova` to a directory holding `bin/kova`, to use that one instead. From the repository root:
@@ -62,10 +62,10 @@ cc -std=c11 -I"$k" examples/c/main.c "$k/libkstash.a" -lm -o "$k/example"
 A Kova package depends on kstash directly, with no C in between. From your package:
 
 ```sh
-kova add https://github.com/kovalang-org/kstash@0.1.1
+kova add https://github.com/kovalang-org/kstash@0.1.2
 ```
 
-This writes `kstash = { git = …, version = "0.1.1", hash = … }` under `[deps]`. To work on kstash and your package side by side, add a checkout as a path dependency instead: `kova add ../kstash`.
+This writes `kstash = { git = …, version = "0.1.2", hash = … }` under `[deps]`. To work on kstash and your package side by side, add a checkout as a path dependency instead: `kova add ../kstash`.
 
 Then `import kstash` gives the [Kova API](DESIGN.md#13-kova-api): `kstash::Store` with `open`, `get_many`, `put_many`, `stats` and `close`, the same calls as the C API. For a single key, fall back to your own `derive` on a miss or an error:
 
@@ -213,7 +213,7 @@ _Note 4_: run 1 of 2 on an AMD Ryzen 5 8600G, Fedora 43, btrfs on NVMe, with a w
 ## Status
 
 - **Pre-v1**: the Kova and C APIs may still change before v1.
-- **Platforms**: Linux (`x86-64`, `arm64`, glibc 2.34 or later) and macOS (Apple silicon). See [platform verification](DESIGN.md#platform-verification).
+- **Platforms**: Linux (`x86-64`, `arm64`, glibc 2.34 or later) and macOS (Apple silicon). Windows lacks the POSIX `mmap` interface used by `c.h`. See [platform verification](DESIGN.md#platform-verification).
 - **Testing**: [simulation](docs/writeup.md#simulation) covered one million seeds. Kill, corruption, race and fill tests passed on all three platforms, and [power-loss replay on ext4](docs/writeup.md#real-disk-power-loss-replay) checked 192 crash states with no wrong reads, crashes or failures. See [test commands](DESIGN.md#running-the-tests).
 
 ## Docs

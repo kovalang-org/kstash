@@ -1,6 +1,6 @@
 # Releases kstash when a tag vX.Y.Z on main is pushed. The version is the tag less its `v` and must equal
-# kova.toml's. Each platform builds its archive with the Kova commit pinned in kova-commit (built and cached as in
-# ci.yml, sharing its cache): kstash-<version>-<platform>.tar.gz unpacks to kstash-<version>-<platform>/ with
+# kova.toml's. Each platform builds its archive with the Kova release in kova-version:
+# kstash-<version>-<platform>.tar.gz unpacks to kstash-<version>-<platform>/ with
 # kstash.h, libkstash.a, the shared library, the kstash CLI and LICENSE. A fresh runner of the same platform,
 # without Kova, checks it: the C example in both link modes, the CLI and the oldest glibc or macOS it needs. Only when all
 # three pass does the publish job make the GitHub release with the archives and SHA256SUMS.
@@ -77,7 +77,7 @@ jobs:
           - { platform: macos-arm64, runner: macos-15 }
     name: build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120  # a cache miss builds Kova
+    timeout-minutes: 120
     env:
       NAME: kstash-${{ needs.version.outputs.version }}-${{ matrix.platform }}
     steps:
@@ -85,44 +85,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - id: pin
-        run: echo "commit=$(cat kova-commit)" >> "$GITHUB_OUTPUT"
-
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/kova
-          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
-
-      # On a cache miss only: Kova's sources and its pinned Zig, to build it.
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: kovalang-org/kova
-          ref: ${{ steps.pin.outputs.commit }}
-          path: kova-src
-          persist-credentials: false
-
-      - name: Build Kova
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          python3 kova-src/tools/gate/workflow.py zig "$RUNNER_TEMP/toolchains"
-          python3 kova-src/tools/release/archive.py --out "$RUNNER_TEMP/dist" ${{ matrix.platform }}
-          tar xzf "$RUNNER_TEMP/dist/kova-${{ matrix.platform }}.tar.gz" -C "$RUNNER_TEMP"
-          mv "$RUNNER_TEMP/kova-${{ matrix.platform }}" "$RUNNER_TEMP/kova"
-
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/kova
-          key: kova-${{ matrix.platform }}-${{ steps.pin.outputs.commit }}
-
-      - name: Kova, the pinned commit
-        run: |
-          echo "KOVA=$RUNNER_TEMP/kova/kova" >> "$GITHUB_ENV"
-          mkdir dist
-          "$RUNNER_TEMP/kova/kova" version | tee dist/kova-version
-          grep -qF "(commit $(cut -c1-12 kova-commit))" dist/kova-version
+      - run: bash .github/setup-kova
+      - run: mkdir dist && tools/kova version | tee dist/kova-version
 
       - run: tools/kova build --release
       - name: CLI
