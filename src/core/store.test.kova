@@ -532,10 +532,11 @@ test "a put that can't take the lock in time is dropped as busy" (sim: testing::
 
 // ---- the mutation log: I4, I7, I9, I10 ----
 
-// Checks a whole log: segments are only appended to (I4); a segment or index is removed, or replaced by a create,
-// only once a durable manifest no longer names it (I9); every manifest is valid and names a correctly sized index.
-// Except at creation both files and their directory entries must be synced before the rename (I10).
-// A test's change to the manifest (`Call.Outside`) forgets the durable one: the store may be wiped after it.
+// Checks a whole log: segments are only appended to (I4); a segment or index is removed, or
+// replaced by a create, only once a durable manifest no longer names it (I9); every manifest is
+// valid and names a correctly sized index. Except at creation both files and their directory
+// entries must be synced before the rename (I10). A test's change to the manifest (`Call.Outside`)
+// forgets the durable one: the store may be wiped after it.
 fn (d: MemDisk).check_log() {
     var names = Map<String, usize>.new()
     var ends = Map<usize, u64>.new()
@@ -643,8 +644,8 @@ fn store_bytes(s: Store<MemDisk>) u64 {
 
 test "rolls evict whole segments to keep the budget, index included (I8)" (sim: testing::World) {
     let io: std::Io = sim.io()
-    // 16 full segments and the manifest fit, but not with the index. Check between rolls too:
-    // just after a roll the empty space in the active segment can hide a missing index charge.
+    // 16 full segments and the manifest fit, but not with the index. Check between rolls too: just
+    // after a roll the empty space in the active segment can hide a missing index charge.
     let budget: u64 = SMALL_BUDGET + 4096
     let len: u32 = 1024 - 48
     var s: Store<MemDisk> = open_store(budget, io)
@@ -859,7 +860,8 @@ test "at the index cap, occupancy rebuilds only once a quarter of the sample is 
     }
     testing::expect(s.stats().evicted == 0)
     testing::expect(s.stats().rebuilds == before.rebuilds)
-    // Every other slot dead (as if their segments were evicted): a rebuild at the same size frees them.
+    // Every other slot dead (as if their segments were evicted): a rebuild at the same size frees
+    // them.
     let m: Manifest = manifest_of(s)
     let dead: u64 = pack_loc(m.oldest -% 1, 0, 0)
     for pos in 0..<(m.slots() / 2) {
@@ -935,8 +937,8 @@ test "a small put after a garbage index leaves room for the next batch" (sim: te
 test "segment rebuilds at 8 MiB can shrink, but not below creation size" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(8 * SMALL_BUDGET, io)
-    // 4,096 records per segment. Force a scan on each repair: 8,192 then 13,192
-    // records straddle the 0.5 to 1 MiB size step (not counting the tail).
+    // 4,096 records per segment. Force a scan on each repair: 8,192 then 13,192 records straddle
+    // the 0.5 to 1 MiB size step (not counting the tail).
     try put_range(mut s, 0, 8192, 16, io)
     s.disk->drop_file(Name.Index{ id: s.m.index_id })
     try put_range(mut s, 8192, 13192, 16, io)
@@ -944,8 +946,8 @@ test "segment rebuilds at 8 MiB can shrink, but not below creation size" (sim: t
     s.disk->drop_file(Name.Index{ id: s.m.index_id })
     try put_one(mut s, 13192, 16, io)
     testing::expect(manifest_of(s).log2_slots == 16)
-    // Lose one sealed segment: a half-size target keeps the index. Lose the other two:
-    // a quarter-size target shrinks it to the floor.
+    // Lose one sealed segment: a half-size target keeps the index. Lose the other two: a
+    // quarter-size target shrinks it to the floor.
     s.disk->drop_file(Name.Segment{ gen: 1 })
     s.disk->drop_file(Name.Index{ id: s.m.index_id })
     try put_one(mut s, 13193, 16, io)
@@ -961,9 +963,9 @@ test "segment rebuilds at 8 MiB can shrink, but not below creation size" (sim: t
 test "steady eviction does not flip index sizes at each rebuild" (sim: testing::World) {
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(SMALL_BUDGET, io)
-    // 128 records per segment, one segment per publish. With 4,096 slots, 13 sealed
-    // segments fit (1,664 live entries); with 8,192, only 12 (1,536). Sizing at 2.5×
-    // alone would grow on every rebuild of the smaller table and shrink on every other.
+    // 128 records per segment, one segment per publish. With 4,096 slots, 13 sealed segments fit
+    // (1,664 live entries); with 8,192, only 12 (1,536). Sizing at 2.5× alone would grow on every
+    // rebuild of the smaller table and shrink on every other.
     var next: u64 = 0
     for next < 50000 && s.stats().rebuilds < 4 {
         try put_range(mut s, next, next + 128, 464, io)
@@ -1180,8 +1182,8 @@ test "fuzz: damaged record headers and slots read as misses; a segment scan inde
             damage_record(mut bytes, offs[usize(r)], fuzz_len(r), kind, io)
             s.disk->put_file(Name.Segment{ gen: 1 }, bytes)
         } else {
-            // Keep the fingerprint and live gen. Try the whole location range, or point
-            // at a real record with a random length so the verifier sees its header.
+            // Keep the fingerprint and live gen. Try the whole location range, or point at a real
+            // record with a random length so the verifier sees its header.
             let pos: ?u64 = slot_of(s, fp_of(r))
             if pos == null {
                 panic("no slot")
@@ -1220,14 +1222,15 @@ test "a segment scan stops at the reservation: a record ending there is kept, on
     sim: testing::World,
 ) {
     let io: std::Io = sim.io()
-    // 8 MiB: the scanned segment, larger than its reservation, is not evicted by the roll it causes.
+    // 8 MiB: the scanned segment, larger than its reservation, is not evicted by the roll it
+    // causes.
     let budget: u64 = 8388608
     let reserve: u64 = segment_reservation(segment_size(budget))
     for straddle in [_]u64([0, 8]) {
         var s: Store<MemDisk> = open_store(budget, io)
         try put_one(mut s, 0, 100, io)
-        // Right after key 0: a record whose check verifies but whose `len` is past the limit is no record (a slot
-        // can't hold that length).
+        // Right after key 0: a record whose check verifies but whose `len` is past the limit is no
+        // record (a slot can't hold that length).
         s.disk->poke(Name.Segment{ gen: 1 }, record_size(100), record(4, MAX_VALUE + 1, 1))
         // Key 1 ends at the reservation (or 8 past it); key 2 lies wholly past it.
         let at: u64 = reserve - record_size(200) + straddle
@@ -1245,7 +1248,8 @@ test "a segment scan stops at the reservation: a record ending there is kept, on
     }
 }
 
-// `pack_loc` panics on an offset of 2 GiB or more; `append` must roll before an active segment's size gets there.
+// `pack_loc` panics on an offset of 2 GiB or more; `append` must roll before an active segment's
+// size gets there.
 test "an active segment of any reported size rolls before the next append" (sim: testing::World) {
     let io: std::Io = sim.io()
     let seg: u64 = segment_size(SMALL_BUDGET)
@@ -1266,7 +1270,8 @@ test "an active segment of any reported size rolls before the next append" (sim:
         testing::expect(s.stats().rebuilds == 1)
         testing::expect(hit(mut s, 1, 10, io) && hit(mut s, 2, 10, io))
         hit(mut s, 0, 10, io)
-        // Another huge size in the window: the sealed sum saturates and eviction empties the window.
+        // Another huge size in the window: the sealed sum saturates and eviction empties the
+        // window.
         s.disk->fake_size(Name.Segment{ gen: 2 }, u64.MAX)
         later(io)
         try put_one(mut s, 5, 10, io)
@@ -1638,8 +1643,8 @@ test "a promotion reserves its slot even when its append evicts the original" (
     for fp_of(i) % s.m.slots() != home {
         i += 1
     }
-    // The colliding insert fills gen 15; the promotion rolls into 16. Gen 1's slot now looks
-    // dead to free_slot, but the batch already owes that slot to the promotion.
+    // The colliding insert fills gen 15; the promotion rolls into 16. Gen 1's slot now looks dead
+    // to free_slot, but the batch already owes that slot to the promotion.
     try put_one(mut s, i, 65536 - 48, io)
     testing::expect(s.m.oldest == 2 && s.stats().promoted == 1)
     testing::expect(gen_of(mut s, 0, io) == 16)
@@ -1651,8 +1656,8 @@ test "a wipe during promotion discards the old index position (I3, I14)" (sim: t
     let io: std::Io = sim.io()
     var s: Store<MemDisk> = open_store(4 * SMALL_BUDGET, io)
     try put_one(mut s, 0, 0, io)
-    // The last gen is one dense batch from full. A pending promotion will roll into a
-    // smaller epoch, where its original position would extend the index past its end.
+    // The last gen is one dense batch from full. A pending promotion will roll into a smaller
+    // epoch, where its original position would extend the index past its end.
     let m = Manifest{
         log2_slots: s.m.log2_slots,
         epoch: s.m.epoch,
@@ -1954,8 +1959,8 @@ fn (call: Call).reads() bool {
     )
 }
 
-// 8 KiB records: eight fill a segment at `SMALL_BUDGET`, so a few puts reach eviction, and one is a promotion
-// candidate (S / 8 bytes of them).
+// 8 KiB records: eight fill a segment at `SMALL_BUDGET`, so a few puts reach eviction, and one is a
+// promotion candidate (S / 8 bytes of them).
 const FAULT_LEN: u32 = 8144
 // Keys per put of the script.
 const FAULT_BATCH: u64 = 8
@@ -1969,7 +1974,8 @@ fn (d: MemDisk).manifest_or_null() ?Manifest {
     return Manifest.decode(bytes)
 }
 
-// Fills every empty slot of the index the manifest names with a dead one (a gen outside the window).
+// Fills every empty slot of the index the manifest names with a dead one (a gen outside the
+// window).
 fn (d: mut MemDisk)->crowd_index() {
     let m: ?Manifest = d.manifest_or_null()
     if m == null {
@@ -1990,10 +1996,10 @@ fn (d: mut MemDisk)->crowd_index() {
     d->poke(name, 0, index)
 }
 
-// The fault and kill tests' script: fills the store past eviction, promotes, crowds the index with dead slots
-// (an occupancy rebuild), loses the index (a rebuild from the segments), damages the manifest (a wipe), and puts
-// on. A failed put is what a fault does: ignored; `hits` checks every read against the oracle. Returns the keys
-// used: `0..<n`.
+// The fault and kill tests' script: fills the store past eviction, promotes, crowds the index with
+// dead slots (an occupancy rebuild), loses the index (a rebuild from the segments), damages the
+// manifest (a wipe), and puts on. A failed put is what a fault does: ignored; `hits` checks every
+// read against the oracle. Returns the keys used: `0..<n`.
 fn scenario(s: mut Store<MemDisk>, io: std::Io) u64 {
     var next: u64 = 0
     for batch in 0..<24 {
@@ -2032,9 +2038,10 @@ struct Run {
     stats: Stats,
 }
 
-// Runs the scenario over `disk` (faults set on it already), then recovers with a fresh handle on the disk, faults
-// cleared: it opens, every hit is the value put, a put works, and after its roll `v1/` holds only the window's
-// segments, the index and the manifest (I11). The whole log passes `check_log`.
+// Runs the scenario over `disk` (faults set on it already), then recovers with a fresh handle on
+// the disk, faults cleared: it opens, every hit is the value put, a put works, and after its roll
+// `v1/` holds only the window's segments, the index and the manifest (I11). The whole log passes
+// `check_log`.
 fn (disk: own MemDisk).run_script(io: std::Io) Run {
     var s: Store<MemDisk> = (own disk).open_small(io)
     let next: u64 = scenario(mut s, io)

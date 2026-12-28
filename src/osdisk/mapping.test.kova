@@ -111,12 +111,12 @@ fn append_all(path: String, io: std::Io) !std::IoError {
     }
 }
 
-// A cap on the reader's tries, so a writer that stops early fails the test instead of hanging it: far more than the
-// 1-3 × 10^5 tries the writer's few hundred appends take.
+// A cap on the reader's tries, so a writer that stops early fails the test instead of hanging it:
+// far more than the 1-3 × 10^5 tries the writer's few hundred appends take.
 const RACE_MAX_READS: u64 = 20_000_000
 
-// Reads at random offsets, on a thread of its own and without pause, until the whole file reads; every read that
-// succeeds holds the oracle's bytes. Returns how many succeeded past the first EOF.
+// Reads at random offsets, on a thread of its own and without pause, until the whole file reads;
+// every read that succeeds holds the oracle's bytes. Returns how many succeeded past the first EOF.
 fn read_racing(path: String, seed: u64) u64!std::IoError {
     var m: ?Mapping = try Mapping.open(path, RACE_END)
     if m == null {

@@ -1,6 +1,6 @@
 // kstash: an embedded key-value store for derived-data caches shared by many short-lived processes.
-// Two public APIs over one core: the Kova API below (`DESIGN.md` §13) and the C exports that wrap it
-// (§14).
+// Two public APIs over one core: the Kova API below (`DESIGN.md` §13) and the C exports that wrap
+// it (§14).
 
 import std
 import kstash::core
@@ -144,7 +144,8 @@ fn error_code(cause: std::IoError) i32 {
     }
 }
 
-// Opens or creates a store. One thread at a time per handle. On failure returns NULL and sets status.
+// Opens or creates a store. One thread at a time per handle. On failure returns NULL and sets
+// status.
 export c fn kstash_open(path: String, opts: KstashOptions, status: mut i32, io: std::Io) ?Kstash {
     status.* = KSTASH_ERR_ARG
     if (opts.flags & ~KSTASH_SYNC_SEAL) != 0 {
@@ -171,8 +172,9 @@ export c fn kstash_open(path: String, opts: KstashOptions, status: mut i32, io: 
     }
 }
 
-// Returns keys answered or KSTASH_ERR_ARG. One lens entry per 32-byte key: byte length or KSTASH_MISS.
-// Hits are packed into out in key order. Retry the suffix if full; KSTASH_MAX_VALUE bytes guarantee progress.
+// Returns keys answered or KSTASH_ERR_ARG. One lens entry per 32-byte key: byte length or
+// KSTASH_MISS. Hits are packed into out in key order. Retry the suffix if full; KSTASH_MAX_VALUE
+// bytes guarantee progress.
 export c fn kstash_get_many(
     s: mut Kstash,
     keys: []u8,
@@ -187,7 +189,8 @@ export c fn kstash_get_many(
     return i64(n)
 }
 
-// One length per 32-byte key, values packed in key order. Best effort; see stats for per-item outcomes.
+// One length per 32-byte key, values packed in key order. Best effort; see stats for per-item
+// outcomes.
 export c fn kstash_put_many(s: mut Kstash, keys: []u8, values: []u8, lens: []u32, io: std::Io) i32 {
     let result: !PutError = s.store->put_many(keys, values, lens, io)
     match result.error {

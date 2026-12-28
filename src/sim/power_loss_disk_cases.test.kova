@@ -213,8 +213,8 @@ test "an unsynced extending write may be cut at any sector boundary inside it" (
     t.expect_only(["", "0", "B", "00", "0B", "B0", "BB"])
 }
 
-// A sector holding `X` then `Y` (2 KiB each), synced; then `A` over its second half, then over
-// its first, unsynced.
+// A sector holding `X` then `Y` (2 KiB each), synced; then `A` over its second half, then over its
+// first, unsynced.
 fn two_writes_one_sector(dir: String, io: std::Io) !std::IoError {
     var d: Pld = try locked_disk(dir, io)
     var old: List<u8> = filled(2048, 'X')
@@ -347,8 +347,8 @@ test "a create not followed by a directory sync may vanish with its synced data"
     t.expect_only(["", "seg.2=data "])
 }
 
-// `seg.1` durable with `A`, overwritten with `B` unsynced, then created anew over and written
-// with `C`, unsynced: the remove and the create since the last directory sync keep a prefix.
+// `seg.1` durable with `A`, overwritten with `B` unsynced, then created anew over and written with
+// `C`, unsynced: the remove and the create since the last directory sync keep a prefix.
 fn create_over_unsynced(dir: String, io: std::Io) !std::IoError {
     var d: Pld = try locked_disk(dir, io)
     try durable(mut d, SEG1, filled(4096, 'A'), io)
@@ -621,8 +621,8 @@ fn killed_at(dir: String, step: String, pause: u64, io: std::Io) !std::IoError {
     try Config{ .. }.save(io)
 }
 
-// A step and the mutation it is killed at, `seg.1` holding "old!" before: what the disk holds
-// once that mutation's record is journaled and not done, and after the next holder's redo.
+// A step and the mutation it is killed at, `seg.1` holding "old!" before: what the disk holds once
+// that mutation's record is journaled and not done, and after the next holder's redo.
 struct Step {
     name: String,
     pause: u64 = 1,
@@ -693,8 +693,8 @@ test "a timeout at the pause after journaling a write panics" (
     try Config{ pause: 1, .. }.save(io)
     var d: Pld = try locked_disk("/s/v1", io)
     let f: core::File = try d->open_write(SEG1, io)
-    // Returning TimedOut would let a write of "X" become the last record. Redo would then
-    // leave "XAAA" on disk, though the journal says "XBBB".
+    // Returning TimedOut would let a write of "X" become the last record. Redo would then leave
+    // "XAAA" on disk, though the journal says "XBBB".
     try d->write_at(f, 0, "BBBB", io.within(1s))
 }
 

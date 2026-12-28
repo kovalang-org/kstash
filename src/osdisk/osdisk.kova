@@ -1,5 +1,6 @@
-// OsDisk: the disk of the product (`DESIGN.md` §15). The index and segments are read through mappings; everything
-// else (manifest, writes, directory, lock, sync) is `FsDisk`'s, which the simulated tests cover.
+// OsDisk: the disk of the product (`DESIGN.md` §15). The index and segments are read through
+// mappings; everything else (manifest, writes, directory, lock, sync) is `FsDisk`'s, which the
+// simulated tests cover.
 
 import std
 import kstash::core
@@ -45,7 +46,8 @@ fn (d: mut OsDisk)->opened(f: core::File) ?mut Open in d {
     return d.files[usize(f.id)]
 }
 
-// `FsDisk`'s file behind `f`: `NotOpen` if `f` isn't open, `PermissionDenied` if it is mapped (read-only).
+// `FsDisk`'s file behind `f`: `NotOpen` if `f` isn't open, `PermissionDenied` if it is mapped
+// (read-only).
 fn (d: mut OsDisk)->fs_file(f: core::File) core::File!std::IoError {
     let open: ?Open = d->opened(f)
     if open == null {
@@ -80,7 +82,8 @@ pub fn (d: mut OsDisk)->open_read(
     }
 }
 
-// A mapped file's read never returns an error (`Mapping.read_at`); a file from FsDisk is read with `pread`.
+// A mapped file's read never returns an error (`Mapping.read_at`); a file from FsDisk is read with
+// `pread`.
 pub fn (d: mut OsDisk)->read_at(
     f: core::File,
     off: u64,
@@ -163,8 +166,9 @@ pub fn (d: mut OsDisk)->unlock_writer(io: std::Io) {
     d.fs->unlock_writer(io)
 }
 
-// Closes FsDisk's file, or unmaps a mapped one (dropping its slot runs `Mapping.cleanup`); the core closes a mapped
-// file only between calls of its API (`DESIGN.md` §12). Closing a file that isn't open does nothing.
+// Closes FsDisk's file, or unmaps a mapped one (dropping its slot runs `Mapping.cleanup`); the core
+// closes a mapped file only between calls of its API (`DESIGN.md` §12). Closing a file that isn't
+// open does nothing.
 pub fn (d: mut OsDisk)->close(f: core::File, io: std::Io) {
     let open: ?Open = d->opened(f)
     if open == null {

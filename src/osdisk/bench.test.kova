@@ -40,11 +40,12 @@ fn bench_round(
     return sum
 }
 
-// Why reads map: 5,000 random 1 KiB reads of a warm 16 MiB segment through `OsDisk` (a fresh handle per round, so
-// its page faults count, as in a fresh process; and a handle that read before) and through `FsDisk` (`pread`).
-// Best of 5 rounds, appended to `$KSTASH_BENCH_OUT` if set (a passing release test shows no output) with the
-// directory it ran in. Asserts only that all read the same bytes. The file lives under `$TMPDIR`: set it to a disk
-// file system (`TMPDIR=/var/tmp`) where `/tmp` is a tmpfs, as on Fedora, to measure what a cache sees:
+// Why reads map: 5,000 random 1 KiB reads of a warm 16 MiB segment through `OsDisk` (a fresh handle
+// per round, so its page faults count, as in a fresh process; and a handle that read before) and
+// through `FsDisk` (`pread`). Best of 5 rounds, appended to `$KSTASH_BENCH_OUT` if set (a passing
+// release test shows no output) with the directory it ran in. Asserts only that all read the same
+// bytes. The file lives under `$TMPDIR`: set it to a disk file system (`TMPDIR=/var/tmp`) where
+// `/tmp` is a tmpfs, as on Fedora, to measure what a cache sees:
 // `KSTASH_BENCH_OUT=<file> TMPDIR=/var/tmp tools/kova test --release src/osdisk/bench.test.kova`.
 test "bench: 5,000 random 1 KiB reads, OsDisk vs FsDisk" (io: std::Io) {
     let path: String = try fs::mkdtemp(io)

@@ -1,4 +1,5 @@
-// On-disk formats (`DESIGN.md` §3, §5, §7). Everything read from disk is untrusted: decoders validate.
+// On-disk formats (`DESIGN.md` §3, §5, §7). Everything read from disk is untrusted: decoders
+// validate.
 
 import std
 import std::math
@@ -20,8 +21,9 @@ pub const ID_LIMIT: u64 = 0x8000000000000000
 // "KSTASH\0\0" little-endian.
 const MAGIC: u64 = 0x000048534154534b
 
-// A slot's location word: gen16 << 48 | (offset / 8) << 20 | len. The caller's record is 8-aligned below 2 GiB
-// with a value of at most `MAX_VALUE` bytes; anything else is a bug in the writer, not bad disk bytes.
+// A slot's location word: gen16 << 48 | (offset / 8) << 20 | len. The caller's record is 8-aligned
+// below 2 GiB with a value of at most `MAX_VALUE` bytes; anything else is a bug in the writer, not
+// bad disk bytes.
 pub fn pack_loc(gen: u64, off: u64, len: u32) u64 {
     if off % 8 != 0 || off >= 0x80000000 || len > MAX_VALUE {
         panic("pack_loc: offset ${off} or length ${len} out of range")
@@ -55,8 +57,8 @@ pub fn segment_size(budget: u64) u64 {
     return s
 }
 
-// What a segment mapping must cover: a segment ends at most one record past S. Not page-rounded: the disk that
-// maps it rounds up to its page size (§7).
+// What a segment mapping must cover: a segment ends at most one record past S. Not page-rounded:
+// the disk that maps it rounds up to its page size (§7).
 pub fn segment_reservation(seg: u64) u64 {
     return seg + record_size(MAX_VALUE)
 }
@@ -65,8 +67,8 @@ pub fn index_bytes(log2_slots: u32) u64 {
     return ((u64(1) << u64(log2_slots)) + MAX_PROBE) * SLOT_LEN
 }
 
-// The largest index size for a budget: the largest power of two with 16 × slots ≤ min(B / 8, 256 MiB) (§5). The
-// 128 tail slots aren't counted; 256 MiB / 16 is 2^24 = `MAX_LOG2_SLOTS`.
+// The largest index size for a budget: the largest power of two with 16 × slots ≤ min(B / 8, 256
+// MiB) (§5). The 128 tail slots aren't counted; 256 MiB / 16 is 2^24 = `MAX_LOG2_SLOTS`.
 pub fn max_log2_slots(budget: u64) u32 {
     let limit: u64 = math::min(budget / 8, u64(268435456))
     var l: u32 = MIN_LOG2_SLOTS
@@ -76,7 +78,8 @@ pub fn max_log2_slots(budget: u64) u32 {
     return l
 }
 
-// Slots for `entries` live entries: the power of two ≥ 2.5 × entries, clamped to [2^10, the budget's cap].
+// Slots for `entries` live entries: the power of two ≥ 2.5 × entries, clamped to [2^10, the
+// budget's cap].
 pub fn log2_slots_for(entries: u64, budget: u64) u32 {
     // Past 2^32 entries the cap decides anyway; clamping keeps `× 5` from overflowing.
     let e: u64 = math::min(entries, u64(1) << 32)
@@ -88,8 +91,8 @@ pub fn initial_log2_slots(budget: u64) u32 {
     return log2_at_least(budget / 512 + math::min(budget % 512, u64(1)), budget)
 }
 
-// Don't dirty a budget-sized index for a small first batch. Leave room for 2.5×
-// the batch, up to the budget-based size. The empty store sets the rebuild floor (§5).
+// Don't dirty a budget-sized index for a small first batch. Leave room for 2.5× the batch, up to
+// the budget-based size. The empty store sets the rebuild floor (§5).
 fn creation_log2_slots(entries: u64, budget: u64) u32 {
     return math::min(
         initial_log2_slots(budget),
@@ -175,8 +178,8 @@ pub fn (m: Manifest).valid() bool {
     )
 }
 
-// The live gen a slot's 16 bits resolve to in this window, or null if dead (§4). Never wraps, valid manifest or
-// not: the result is at most `active`.
+// The live gen a slot's 16 bits resolve to in this window, or null if dead (§4). Never wraps, valid
+// manifest or not: the result is at most `active`.
 pub fn (m: Manifest).resolve(gen16: u64) ?u64 {
     let d: u64 = (gen16 -% m.oldest) & 0xffff
     if m.active < m.oldest || d > m.active - m.oldest {

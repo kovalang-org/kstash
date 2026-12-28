@@ -56,7 +56,8 @@ test "the index and segments read through a mapping bounded by the EOF and the l
     testing::expect(d->reads_right(idx, 0, 4096, io))
     testing::expect(d->reads_right(seg, 0, 3000, io))
     testing::expect(!d->reads(seg, 2999, 2, io))
-    // An empty read past the EOF but within the limit is true, as through FsDisk; past the limit, false.
+    // An empty read past the EOF but within the limit is true, as through FsDisk; past the limit,
+    // false.
     testing::expect(d->reads(seg, 5000, 0, io))
     testing::expect(!d->reads(seg, 8193, 0, io))
     testing::expect(try d->size(seg, io) == 3000)
@@ -133,7 +134,8 @@ test "a FIFO, link or directory at a mapped name is missing, not a hang or an er
         .run(process::Stdin.Empty, io)
     )
     testing::expect(made.exit == process::Exit.Exited{ code: 0 })
-    // Without `O_NONBLOCK`, the delayed writer unblocks the open after 10 s so the test fails instead of hanging.
+    // Without `O_NONBLOCK`, the delayed writer unblocks the open after 10 s so the test fails
+    // instead of hanging.
     var cmd = process::Command.new("sh", ["-c", "sleep 10; : > \"$1\"", "sh", "${path}/v1/seg.1"])
     cmd.own_group = true  // Kill both the shell and sleep.
     let start: std::Instant = time::monotonic(io)

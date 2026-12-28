@@ -84,8 +84,8 @@ struct Promo {
     gen: u64,
 }
 
-// `at` is the input row until serialisation, then the offset in the batch buffer.
-// `loc` and `gen` are set once appended.
+// `at` is the input row until serialisation, then the offset in the batch buffer. `loc` and `gen`
+// are set once appended.
 struct Rec {
     at: usize,
     size: u64,
@@ -121,7 +121,8 @@ enum Found {
 pub struct Store<D: Disk> {
     disk: D,
     opts: Options,
-    // The view (§10): the manifest last read and its index. `index` null: no view, every get misses.
+    // The view (§10): the manifest last read and its index. `index` null: no view, every get
+    // misses.
     m: Manifest,
     index: ?File,
     segs: Map<u64, Seg>,
@@ -249,8 +250,8 @@ fn (s: mut Store<D>)->read_manifest(io: std::Io) ?Manifest!std::IoError {
     return Manifest.decode(buf)
 }
 
-// `read_at` as the disk reports it: false past the EOF or the open's limit, an error when the
-// read failed. Writers fail on the error; readers take both as a miss (`read_or_miss`).
+// `read_at` as the disk reports it: false past the EOF or the open's limit, an error when the read
+// failed. Writers fail on the error; readers take both as a miss (`read_or_miss`).
 fn (s: mut Store<D>)->read(f: File, off: u64, buf: mut []u8, io: std::Io) bool!std::IoError {
     return try s.disk->read_at(f, off, mut buf, io)
 }
@@ -376,9 +377,9 @@ fn (s: mut Store<D>)->maybe_refresh(io: std::Io) {
     }
 }
 
-// The file of live segment `g`, null if missing. Readers cache even a missing sealed segment
-// (safe: the handle never opens a gen outside its window, §4), but not a missing active one:
-// the next writer recreates it.
+// The file of live segment `g`, null if missing. Readers cache even a missing sealed segment (safe:
+// the handle never opens a gen outside its window, §4), but not a missing active one: the next
+// writer recreates it.
 fn (s: mut Store<D>)->open_segment(g: u64, cache: bool, io: std::Io) ?File!std::IoError {
     let known: ?Seg = s.segs.get(g)
     if known != null {
@@ -392,8 +393,8 @@ fn (s: mut Store<D>)->open_segment(g: u64, cache: bool, io: std::Io) ?File!std::
     return f
 }
 
-// Maintenance can visit the whole window (2^14 files). Borrow a cached handle, but don't pin
-// a segment opened only for sizing or scanning.
+// Maintenance can visit the whole window (2^14 files). Borrow a cached handle, but don't pin a
+// segment opened only for sizing or scanning.
 fn (s: mut Store<D>)->release_segment(g: u64, f: File, io: std::Io) {
     if !s.segs.contains(g) {
         s.disk->close(f, io)
@@ -593,8 +594,8 @@ pub fn (s: mut Store<D>)->put_many(keys: []u8, values: []u8, lens: []u32, io: st
             s.counts.too_large += 1
             continue
         }
-        // First value wins. On a fingerprint collision keep probing in `seen` so a
-        // duplicate of either key finds its own first row. The on-disk fp never changes.
+        // First value wins. On a fingerprint collision keep probing in `seen` so a duplicate of
+        // either key finds its own first row. The on-disk fp never changes.
         let fp: u64 = fingerprint(key)
         var tag: u64 = fp
         var first: ?usize = seen.get(tag)
@@ -668,8 +669,8 @@ fn (s: mut Store<D>)->await_writer(
         if got {
             return true
         }
-        // Another publisher can do our work while we wait. Use only the reader's view
-        // here; the survivors still have to pass the locked recheck (I6, I15).
+        // Another publisher can do our work while we wait. Use only the reader's view here; the
+        // survivors still have to pass the locked recheck (I6, I15).
         s->refresh(io)
         s->recheck(mut buf, mut recs, [], io)
         let elapsed: std::Duration = time::monotonic(io) - t0
@@ -701,8 +702,8 @@ fn (s: mut Store<D>)->present(key: []u8, fp: u64, table: []u8, io: std::Io) bool
     }
 }
 
-// Writes header ‖ key ‖ value into `rec`, zeroed and exactly `record_size` bytes, so the
-// padding is already there; `gen` stays 0 until stamped under the lock.
+// Writes header ‖ key ‖ value into `rec`, zeroed and exactly `record_size` bytes, so the padding is
+// already there; `gen` stays 0 until stamped under the lock.
 fn serialise(rec: mut []u8, key: []u8, value: []u8) {
     let len: u32 = u32.wrap(u64(value.len()))
     rec[0..<4] = u32.to_little_endian(len)
@@ -711,8 +712,8 @@ fn serialise(rec: mut []u8, key: []u8, value: []u8) {
     rec[48..<(48 + value.len())] = value
 }
 
-// At one put per index page, read the table once (including the probe tail) rather
-// than a pread per probe, per insertion and again for the gaps between writes.
+// At one put per index page, read the table once (including the probe tail) rather than a pread per
+// probe, per insertion and again for the gaps between writes.
 fn (s: mut Store<D>)->batch_index(n: usize, fresh: bool, io: std::Io) List<u8>!std::IoError {
     let f: ?File = s.w_index
     if f == null || u64(n) < s.m.slots() / (PAGE / SLOT_LEN) {
@@ -807,9 +808,8 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
         return PutError.Io{ cause: pappended.error }
     }
     // Slots. Promotions take theirs first, so no insert of the batch picks them; a record whose
-    // segment a roll in this publish evicted already gets none.
-    // An exhausted generation can wipe the store during append. Never carry the
-    // old table (or its geometry) across that switch.
+    // segment a roll in this publish evicted already gets none. An exhausted generation can wipe
+    // the store during append. Never carry the old table (or its geometry) across that switch.
     var slots = SlotBatch{ .. }
     if epoch == s.m.epoch && table.len() > 0 {
         slots.dirty = List<bool>.filled((table.len() + usize(PAGE) - 1) / usize(PAGE), false)
@@ -819,8 +819,8 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
         slots.taken->reserve(recs.len() + precs.len())
     }
     for r in precs {
-        // A promotion can itself trigger the wipe. Its new record is live but its
-        // reserved position belongs to the old index, which may even be larger.
+        // A promotion can itself trigger the wipe. Its new record is live but its reserved position
+        // belongs to the old index, which may even be larger.
         if epoch == s.m.epoch && s.m.resolve(loc_gen16(r.loc)) == r.gen {
             slots->add(r.slot, r.fp, r.loc)
             s.counts.promoted += 1
@@ -871,9 +871,9 @@ fn (s: mut Store<D>)->publish_held(buf: own List<u8>, recs: own List<Rec>, io: s
     }
 }
 
-// Brings the view and the append handle to the manifest, creating or repairing the store
-// (§10.3 step 3). Never wipes on a read error.
-// True if we just created an empty store under this lock: nothing to recheck.
+// Brings the view and the append handle to the manifest, creating or repairing the store (§10.3
+// step 3). Never wipes on a read error. True if we just created an empty store under this lock:
+// nothing to recheck.
 fn (s: mut Store<D>)->writer_refresh(entries: u64, io: std::Io) bool!std::IoError {
     s.view_at = time::monotonic(io)
     let read: ?Manifest = try s->read_manifest(io)
@@ -886,8 +886,9 @@ fn (s: mut Store<D>)->writer_refresh(entries: u64, io: std::Io) bool!std::IoErro
     return read == null
 }
 
-// Opens the view's index for slot writes and its active segment for appends; an index missing or of the wrong
-// size is rebuilt from the segments first. The held read handle may be of a file removed or damaged since.
+// Opens the view's index for slot writes and its active segment for appends; an index missing or of
+// the wrong size is rebuilt from the segments first. The held read handle may be of a file removed
+// or damaged since.
 fn (s: mut Store<D>)->open_writer(io: std::Io) !std::IoError {
     s->close_index_write(io)
     var index: ?File = try s->open_index_write(io)
@@ -918,8 +919,8 @@ fn (s: mut Store<D>)->open_writer(io: std::Io) !std::IoError {
     s.w_end = sat_add(size, 7) & ~u64(7)
 }
 
-// Appends the records of `buf` in chunks that start below S, rolling between chunks; stamps
-// each record's gen and sets its `loc` (§10.3 step 5).
+// Appends the records of `buf` in chunks that start below S, rolling between chunks; stamps each
+// record's gen and sets its `loc` (§10.3 step 5).
 fn (s: mut Store<D>)->append(buf: mut List<u8>, recs: mut List<Rec>, io: std::Io) !std::IoError {
     var i: usize = 0
     let n: usize = recs.len()
@@ -984,8 +985,8 @@ fn (s: mut Store<D>)->promotion_slot(p: Promo, io: std::Io) ?u64 {
     return null
 }
 
-// In a dense batch, installing each live slot in the private table reserves it
-// for subsequent probes. Sparse batches record just the writes and positions.
+// In a dense batch, installing each live slot in the private table reserves it for subsequent
+// probes. Sparse batches record just the writes and positions.
 struct SlotBatch {
     table: List<u8> = List<u8>.new(),
     dirty: List<bool> = List<bool>.new(),
@@ -1050,8 +1051,8 @@ fn (s: mut Store<D>)->free_slot(
     return null
 }
 
-// Dense batches write contiguous dirty pages, sparse ones sort by position and merge
-// runs at most MERGE_GAP apart. Both use only the locked index handle (I15).
+// Dense batches write contiguous dirty pages, sparse ones sort by position and merge runs at most
+// MERGE_GAP apart. Both use only the locked index handle (I15).
 fn (s: mut Store<D>)->write_slots(slots: own SlotBatch, fresh: bool, io: std::Io) !std::IoError {
     let f: ?File = s.w_index
     if f == null {
@@ -1101,8 +1102,8 @@ fn (s: mut Store<D>)->write_slots(slots: own SlotBatch, fresh: bool, io: std::Io
     }
 }
 
-// Above the budget cap, rebuild immediately. Otherwise sample occupancy (§5): grow a small
-// table at half full, others at 3/4. At the cap we can only free dead slots.
+// Above the budget cap, rebuild immediately. Otherwise sample occupancy (§5): grow a small table at
+// half full, others at 3/4. At the cap we can only free dead slots.
 fn (s: mut Store<D>)->rebuild_due(seed: u64, io: std::Io) bool!std::IoError {
     let index: ?File = s.w_index
     if index == null {
@@ -1157,8 +1158,8 @@ fn (s: mut Store<D>)->roll(io: std::Io) !std::IoError {
         try s->open_writer(io)
         return
     }
-    // A directory sync makes the name durable, not the sparse grow. Before the first
-    // roll names the initial index, sync it (a replacement already synced at rebuild).
+    // A directory sync makes the name durable, not the sparse grow. Before the first roll names the
+    // initial index, sync it (a replacement already synced at rebuild).
     if m.active == 1 && m.index_id == 1 {
         let index: ?File = s.w_index
         if index == null {
@@ -1184,8 +1185,8 @@ fn (s: mut Store<D>)->roll(io: std::Io) !std::IoError {
     s.w_end = 0
 }
 
-// Roll steps 3–6 (§10.4): sums the live segments, writes the manifest of window [oldest', next], then sweeps what no
-// manifest names any more, or never did (I9, I11). Returns oldest'.
+// Roll steps 3–6 (§10.4): sums the live segments, writes the manifest of window [oldest', next],
+// then sweeps what no manifest names any more, or never did (I9, I11). Returns oldest'.
 fn (s: mut Store<D>)->advance(m: Manifest, next: u64, io: std::Io) u64!std::IoError {
     // Sizes of the sealed segments, oldest first; a missing one counts 0.
     var sizes = List<u64>.new()
@@ -1254,8 +1255,8 @@ fn (s: mut Store<D>)->advance(m: Manifest, next: u64, io: std::Io) u64!std::IoEr
     return oldest
 }
 
-// Pass one counts without keeping entries. Pass two inserts directly into the one allocation
-// sized from that count. No second table's worth of (fp, loc) pairs alongside it (I2).
+// Pass one counts without keeping entries. Pass two inserts directly into the one allocation sized
+// from that count. No second table's worth of (fp, loc) pairs alongside it (I2).
 struct Rebuild {
     limit: u64,
     entries: u64 = 0,
@@ -1309,8 +1310,8 @@ fn (s: mut Store<D>)->rebuild(m: Manifest, from_segments: bool, io: std::Io) !st
     let cap: u32 = max_log2_slots(m.budget)
     var b = Rebuild{ limit: index_bytes(cap) / SLOT_LEN, .. }
     try s->collect(mut b, from_segments, io)
-    // Leave at least an empty store's room for the next cold batch. Ignore a one-step
-    // shrink unless required: the extra segments it admits can trigger growth right back (§5).
+    // Leave at least an empty store's room for the next cold batch. Ignore a one-step shrink unless
+    // required: the extra segments it admits can trigger growth right back (§5).
     let floor: u32 = creation_log2_slots(0, m.budget)
     var log2: u32 = math::max(floor, log2_slots_for(b.entries, m.budget))
     if log2 + 1 == m.log2_slots && m.log2_slots <= cap {
@@ -1398,9 +1399,9 @@ fn (s: mut Store<D>)->collect_from_index(b: mut Rebuild, io: std::Io) !std::IoEr
     }
 }
 
-// The verifying records of the live segments, newest segment first, as (fp, loc) pairs (§5): `len` and the EOF
-// are checked before hashing, and the scan resyncs 8 bytes at a time past garbage. At most as many as the largest
-// index for the budget holds (I2); the rest count as dropped.
+// The verifying records of the live segments, newest segment first, as (fp, loc) pairs (§5): `len`
+// and the EOF are checked before hashing, and the scan resyncs 8 bytes at a time past garbage. At
+// most as many as the largest index for the budget holds (I2); the rest count as dropped.
 fn (s: mut Store<D>)->collect_from_segments(b: mut Rebuild, io: std::Io) !std::IoError {
     let m: Manifest = s.m
     var window: List<u8> = List<u8>.filled(usize(SCAN_WINDOW), 0)
@@ -1417,8 +1418,9 @@ fn (s: mut Store<D>)->collect_from_segments(b: mut Rebuild, io: std::Io) !std::I
     }
 }
 
-// A read past the EOF ends the segment's scan; a read error fails the rebuild. A header whose `len` is over
-// `MAX_VALUE` is no record, so `pack_loc` gets an 8-aligned offset below the reservation and a valid length.
+// A read past the EOF ends the segment's scan; a read error fails the rebuild. A header whose `len`
+// is over `MAX_VALUE` is no record, so `pack_loc` gets an 8-aligned offset below the reservation
+// and a valid length.
 fn (s: mut Store<D>)->scan_segment(
     g: u64,
     f: File,
@@ -1491,7 +1493,8 @@ fn (s: mut Store<D>)->wipe(entries: u64, io: std::Io) !std::IoError {
     if filled.error != null {
         return filled.error
     }
-    // Never epoch 0 (no store's) nor the last one seen: a handle's caches must not carry over (I14).
+    // Never epoch 0 (no store's) nor the last one seen: a handle's caches must not carry over
+    // (I14).
     var epoch: u64 = random::seed(io)
     if epoch == 0 || epoch == old_epoch {
         // Skip both forbidden values without retrying against a value from disk.
@@ -1514,7 +1517,8 @@ fn (s: mut Store<D>)->wipe(entries: u64, io: std::Io) !std::IoError {
 
 // Atomic rename; only rolls and rebuilds need durability barriers (§10.7).
 fn (s: mut Store<D>)->write_manifest(m: Manifest, io: std::Io) !std::IoError {
-    // Every manifest written is valid (I10); callers wipe before they would get here with one that isn't.
+    // Every manifest written is valid (I10); callers wipe before they would get here with one that
+    // isn't.
     if !m.valid() {
         return std::IoError.Other
     }

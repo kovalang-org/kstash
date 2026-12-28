@@ -1,5 +1,5 @@
-// Store-level fuzz (§16.2). Damage files *between* calls, without a journal that
-// might repair them. Every hit must still equal value(key); old keys can be lost.
+// Store-level fuzz (§16.2). Damage files *between* calls, without a journal that might repair them.
+// Every hit must still equal value(key); old keys can be lost.
 import std
 import std::fs
 import std::random
@@ -28,15 +28,15 @@ fn damage(mode: u64, io: std::Io) !std::IoError {
         _ => {
             match which {
                 0 => {
-                    // Reach past the manifest checksum into field validation, and
-                    // sometimes through that too (e.g. missing index, changed epoch).
+                    // Reach past the manifest checksum into field validation, and sometimes through
+                    // that too (e.g. missing index, changed epoch).
                     let off: usize = 16 + random::below(usize(4), io) * 8
                     random::fill(mut bytes[off..<(off + 8)], io)
                     bytes[56..] = u64.to_little_endian(core::check64(bytes[..<32], bytes[32..<56]))
                 }
                 1 => {
-                    // True fingerprint, live gen, pointing at another record of the
-                    // same length, a random location, or beyond the reservation.
+                    // True fingerprint, live gen, pointing at another record of the same length, a
+                    // random location, or beyond the reservation.
                     let fp: u64 = core::fingerprint(key(0, 97))
                     let slots: usize = bytes.len() / 16 - usize(core::MAX_PROBE)
                     let home: usize = (usize(fp) & (slots - 1)) * 16

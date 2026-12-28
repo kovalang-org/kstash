@@ -1,5 +1,6 @@
-// Format vectors and decoder fuzzing (`DESIGN.md` §3, §4, §5, §7; I2). Expected encodings and sizes come from
-// `tools/vectors.py`, a reference written from `DESIGN.md` alone; the range checks below are §3's table.
+// Format vectors and decoder fuzzing (`DESIGN.md` §3, §4, §5, §7; I2). Expected encodings and sizes
+// come from `tools/vectors.py`, a reference written from `DESIGN.md` alone; the range checks below
+// are §3's table.
 
 import std::hex
 import std::random
@@ -128,7 +129,8 @@ fn valid_manifest(rng: mut random::PredictableGenerator) Manifest {
     }
 }
 
-// What every decoder result must satisfy: decode ⇒ valid, and encoding it gives back the same bytes.
+// What every decoder result must satisfy: decode ⇒ valid, and encoding it gives back the same
+// bytes.
 fn expect_decode_sound(b: []u8) {
     let m: ?Manifest = Manifest.decode(b)
     if m == null {
@@ -149,7 +151,8 @@ test "Manifest decode(encode(m)) = m for valid manifests" {
     }
 }
 
-// Correctly checksummed manifests with fields at and around every bound: decode accepts exactly §3's valid ones.
+// Correctly checksummed manifests with fields at and around every bound: decode accepts exactly
+// §3's valid ones.
 test "fuzz: Manifest.decode accepts exactly the valid field ranges" {
     var rng = random::PredictableGenerator.new(2)
     var accepted: u64 = 0
@@ -270,8 +273,8 @@ test "pack_loc round trips across gens, offsets below 2 GiB and value lengths" {
     }
 }
 
-// pack_loc's arguments are the writer's own (a record it just placed): out of range is a bug, and it panics
-// rather than write a slot pointing elsewhere.
+// pack_loc's arguments are the writer's own (a record it just placed): out of range is a bug, and
+// it panics rather than write a slot pointing elsewhere.
 test "pack_loc: a misaligned offset panics" panics "pack_loc" {
     pack_loc(1, 12, 1)
 }
@@ -464,7 +467,8 @@ test "log2_slots_for vectors" {
     }
 }
 
-// Entry counts far past any index (a count is the core's, but it must not overflow on the way to the cap).
+// Entry counts far past any index (a count is the core's, but it must not overflow on the way to
+// the cap).
 test "log2_slots_for: huge entry counts take the cap" {
     let counts: [_]u64 = [u64(1) << 32, (u64(1) << 32) + 1, u64.MAX / 5, u64.MAX / 5 + 1, u64.MAX]
     for n in counts {
@@ -473,8 +477,9 @@ test "log2_slots_for: huge entry counts take the cap" {
     }
 }
 
-// Properties of §5's sizing over the whole budget range: within [2^10, 2^24], the index within min(B/8, 256 MiB)
-// counting 16 bytes per slot, and the segment a power of two within [64 KiB, 64 MiB] and ≤ B/32 when B allows.
+// Properties of §5's sizing over the whole budget range: within [2^10, 2^24], the index within
+// min(B/8, 256 MiB) counting 16 bytes per slot, and the segment a power of two within [64 KiB, 64
+// MiB] and ≤ B/32 when B allows.
 test "sizing properties across budgets" {
     var rng = random::PredictableGenerator.new(8)
     for _ in 0..<20000 {
@@ -538,7 +543,8 @@ test "resolve at the window's edges and across 16-bit wraparound" {
     testing::expect(wide.resolve((100000 - 1) & 0xffff) == null)
 }
 
-// For a window, every gen16 resolves to the one live gen with those low bits, or to null when there is none.
+// For a window, every gen16 resolves to the one live gen with those low bits, or to null when there
+// is none.
 fn (m: Manifest).expect_window_exact() {
     var live: u64 = 0
     for gen16 in 0..<u64(65536) {
@@ -560,16 +566,17 @@ test "resolve is exact for random windows" {
     }
 }
 
-// §4's g = oldest + ((gen16 − oldest) mod 2^16) is unbounded arithmetic: near u64.MAX it must not wrap back
-// into the window. `valid` keeps gens below 2^63, but `resolve` stays exact (never a segment outside the
-// window) on any window, valid or not.
+// §4's g = oldest + ((gen16 − oldest) mod 2^16) is unbounded arithmetic: near u64.MAX it must not
+// wrap back into the window. `valid` keeps gens below 2^63, but `resolve` stays exact (never a
+// segment outside the window) on any window, valid or not.
 test "resolve near the top of the u64 range" {
     window(0xffffffffffffffff - 20, 0xffffffffffffffff - 10).expect_window_exact()
     window(0xffffffffffffffff - 16383, 0xffffffffffffffff).expect_window_exact()
     window(0x7fffffffffffffff - 16383, 0x7fffffffffffffff).expect_window_exact()
 }
 
-// A window no valid manifest has (oldest > active, wider than 2^16): no panic, nothing outside [oldest, active].
+// A window no valid manifest has (oldest > active, wider than 2^16): no panic, nothing outside
+// [oldest, active].
 test "resolve on invalid windows" {
     let inverted: Manifest = window(10, 5)
     for gen16 in 0..<u64(65536) {
@@ -579,7 +586,8 @@ test "resolve on invalid windows" {
     window(0xfffffffffffffff0, 0xffffffffffffffff).expect_window_exact()
 }
 
-// For a window of 2^16 gens or more: every gen16 resolves to the first gen with those bits from `oldest`.
+// For a window of 2^16 gens or more: every gen16 resolves to the first gen with those bits from
+// `oldest`.
 fn (m: Manifest).expect_window_exact_wide() {
     for gen16 in 0..<u64(65536) {
         let g: ?u64 = m.resolve(gen16)

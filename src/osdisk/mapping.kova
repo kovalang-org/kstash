@@ -2,8 +2,9 @@ import c
 import std
 import std::ptr
 
-// A read-only shared mapping of a store file's first `limit` bytes (a reservation: it may pass the EOF), and the
-// file's EOF as last observed. Reads touch only bytes below both (I13): a byte past the EOF would raise `SIGBUS`.
+// A read-only shared mapping of a store file's first `limit` bytes (a reservation: it may pass the
+// EOF), and the file's EOF as last observed. Reads touch only bytes below both (I13): a byte past
+// the EOF would raise `SIGBUS`.
 struct Mapping implements std::Cleanup, std::AnyThread {
     fd: i32,
     // Null when `limit` is 0: `mmap` takes no empty length.
@@ -12,11 +13,12 @@ struct Mapping implements std::Cleanup, std::AnyThread {
     eof: u64,
 }
 
-// Maps `path`; null if nothing there is a regular file: missing, or a link, directory, FIFO, socket or device
-// (foreign content, as `list` treats it), or a path with a NUL byte (it can't name a file).
+// Maps `path`; null if nothing there is a regular file: missing, or a link, directory, FIFO, socket
+// or device (foreign content, as `list` treats it), or a path with a NUL byte (it can't name a
+// file).
 //
-// `never_blocks`: the open can't wait (`O_NONBLOCK`: a FIFO opens at once, then fails the regular-file check),
-// and `fstat` and `mmap` only read and set up kernel state.
+// `never_blocks`: the open can't wait (`O_NONBLOCK`: a FIFO opens at once, then fails the
+// regular-file check), and `fstat` and `mmap` only read and set up kernel state.
 #c(never_blocks)
 fn Mapping.open(path: String, limit: u64) ?Mapping!std::IoError {
     let cpath: ?ptr::CString = ptr::CString.from(path.clone())
@@ -68,11 +70,13 @@ fn (m: mut Mapping)->size() u64!std::IoError {
     return u64(size)
 }
 
-// Copies the bytes at `off` into `buf`, or returns false: past the reservation, or past the EOF after one refresh
-// (a failed refresh included). An empty read within the reservation is true, past the EOF too, as `FsDisk`'s
-// (`pread` of nothing succeeds anywhere). Never an error: a page that can't be read raises `SIGBUS` (`DESIGN.md` §1).
+// Copies the bytes at `off` into `buf`, or returns false: past the reservation, or past the EOF
+// after one refresh (a failed refresh included). An empty read within the reservation is true, past
+// the EOF too, as `FsDisk`'s (`pread` of nothing succeeds anywhere). Never an error: a page that
+// can't be read raises `SIGBUS` (`DESIGN.md` §1).
 //
-// `never_blocks`: copying from the mapping may fault pages in from disk, a bounded wait like any memory access.
+// `never_blocks`: copying from the mapping may fault pages in from disk, a bounded wait like any
+// memory access.
 #c(never_blocks)
 fn (m: mut Mapping)->read_at(off: u64, buf: mut []u8) bool {
     let n: u64 = u64(buf.len())

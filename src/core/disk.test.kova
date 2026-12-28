@@ -1,5 +1,6 @@
-// Directory names (`DESIGN.md` §2): `<id>`, `<gen>` are decimal u64 with no leading zeros; any other spelling, and
-// `write.lock`, is not kstash's. Directory entries are untrusted bytes (I2): parsing never panics.
+// Directory names (`DESIGN.md` §2): `<id>`, `<gen>` are decimal u64 with no leading zeros; any
+// other spelling, and `write.lock`, is not kstash's. Directory entries are untrusted bytes (I2):
+// parsing never panics.
 
 import std::random
 import std::testing
@@ -159,7 +160,8 @@ fn spec_is_kstash(s: []u8) bool {
     return false
 }
 
-// Names built to sit near the rules (a kstash prefix, digits, signs, zeros, dots, NUL, non-ASCII), or random bytes.
+// Names built to sit near the rules (a kstash prefix, digits, signs, zeros, dots, NUL, non-ASCII),
+// or random bytes.
 fn fuzz_name(rng: mut random::PredictableGenerator) List<u8> {
     let prefixes: [_]String = [
         "seg.",

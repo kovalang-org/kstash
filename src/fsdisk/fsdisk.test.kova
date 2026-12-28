@@ -7,7 +7,8 @@ import kstash::core
 
 const SEG: core::Name = core::Name.Segment{ gen: 7 }
 
-// Whether a fresh handle on `path` takes the writer lock at once; the handle and its lock go at the return.
+// Whether a fresh handle on `path` takes the writer lock at once; the handle and its lock go at the
+// return.
 fn fresh_handle_locks(path: String, io: std::Io) bool!std::IoError {
     var d = try FsDisk.open(path, io)
     return try d->lock_writer(0s, io)
@@ -307,8 +308,8 @@ test "a writer lock open error is not contention" (sim: testing::World) {
     testing::expect(d->lock_writer(3ms, io).error == std::IoError.IsDir)
 }
 
-// A simulated process: takes the writer lock of the store at `args[1]`, marks `args[1]/held`, then holds the lock
-// for `args[2]` milliseconds and exits.
+// A simulated process: takes the writer lock of the store at `args[1]`, marks `args[1]/held`, then
+// holds the lock for `args[2]` milliseconds and exits.
 fn holder(args: []String, io: std::Io) u8!std::IoError {
     var d = try FsDisk.open(args[1], io)
     if !try d->lock_writer(1s, io) {
@@ -430,8 +431,9 @@ test "read_at past EOF of a file opened to write is false" (sim: testing::World)
     testing::expect(one == "c".bytes())
 }
 
-// The first check that fails on the real OS in the store at `path`, or null. Checks are returned rather than
-// `expect`ed: a failed `expect` panics, a panic drops nothing, and the caller must still remove `path`.
+// The first check that fails on the real OS in the store at `path`, or null. Checks are returned
+// rather than `expect`ed: a failed `expect` panics, a panic drops nothing, and the caller must
+// still remove `path`.
 fn real_os_failure(path: String, io: std::Io) ?String!std::IoError {
     var a = try FsDisk.open(path, io)
     var b = try FsDisk.open(path, io)
@@ -481,8 +483,8 @@ test "on the real OS: create, write, read, list, lock" (io: std::Io) {
     testing::expect(failure == null)
 }
 
-// The first check that fails with FIFOs at `manifest` and `seg.7` of the store at `path`, or null. The simulated
-// disk has no FIFOs, so this runs on the real OS; `mkfifo` makes them.
+// The first check that fails with FIFOs at `manifest` and `seg.7` of the store at `path`, or null.
+// The simulated disk has no FIFOs, so this runs on the real OS; `mkfifo` makes them.
 fn fifo_failure(path: String, io: std::Io) ?String!std::IoError {
     var d = try FsDisk.open(path, io)
     let made: process::Output = try (
@@ -493,7 +495,8 @@ fn fifo_failure(path: String, io: std::Io) ?String!std::IoError {
     if made.exit != process::Exit.Exited{ code: 0 } {
         return "mkfifo failed: ${made.exit}"
     }
-    // Opening a FIFO to read would wait for a writer forever: these return at once, as for a missing file.
+    // Opening a FIFO to read would wait for a writer forever: these return at once, as for a
+    // missing file.
     if try d->open_read(core::Name.Manifest, 64, io) != null {
         return "open_read of a FIFO isn't null"
     }

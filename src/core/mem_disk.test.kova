@@ -22,8 +22,8 @@ enum Call implements std::Equality, std::Hash {
     Remove,
     ListNames,
     Lock,
-    // Not a disk call: a test changed a file behind the store's back (`poke`, `put_file`, `drop_file`). Logged
-    // so `check_log` knows the store's files are no longer only its own doing.
+    // Not a disk call: a test changed a file behind the store's back (`poke`, `put_file`,
+    // `drop_file`). Logged so `check_log` knows the store's files are no longer only its own doing.
     Outside,
 }
 
@@ -78,10 +78,12 @@ struct MemDisk implements Disk {
     log: List<Op>,
     // Bytes `read_at` copied out of index files.
     index_read: u64,
-    // Mutating calls so far; once `kill_at` of them happened, every later one fails: a writer killed there.
+    // Mutating calls so far; once `kill_at` of them happened, every later one fails: a writer
+    // killed there.
     mutations: u64,
     kill_at: u64,
-    // Sizes `size` reports instead of the real ones, by name: a file as large as a lying or huge disk says.
+    // Sizes `size` reports instead of the real ones, by name: a file as large as a lying or huge
+    // disk says.
     sizes: Map<String, u64>,
 }
 
