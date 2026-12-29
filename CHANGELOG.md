@@ -1,3 +1,7 @@
+## kstash 0.1.4
+
+Build from source with Kova 0.3.3.
+
 ## kstash 0.1.3
 
 Build from source with Kova 0.3.2.
